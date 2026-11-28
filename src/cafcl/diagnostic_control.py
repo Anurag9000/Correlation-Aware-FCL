@@ -1,7 +1,7 @@
-"""Initialize, inspect and recover the durable cross-host diagnostic campaign.
+"""Initialize, inspect, dispatch and recover the cross-host diagnostic campaign.
 
-This interface does not estimate GPU capacity or silently dispatch a queue.
-Each explicit launch must follow a separately measured resource admission.
+Dispatch is explicit and uses measured GPU, host RAM and output-disk admission.
+Each claim is committed before its remote worker is started.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _controller(args, state):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "status", "launch", "reconcile", "supervise"))
+    parser.add_argument("command", choices=("init", "status", "launch", "dispatch", "reconcile", "supervise"))
     parser.add_argument("--database", required=True)
     parser.add_argument("--allow-reconstruction", action="store_true")
     parser.add_argument("--subset-probes", action="store_true")
@@ -97,6 +97,12 @@ def main(argv=None):
                                        {"index": args.gpu_index, "uuid": args.gpu_uuid})
             print(json.dumps(result, indent=2, sort_keys=True))
         return 0
+    if args.command == "dispatch":
+        with coordinator_lock(lock_path):
+            result = controller.dispatch_ready()
+            print(json.dumps({"dispatch": result, "summary": _summary(state)}, indent=2,
+                             sort_keys=True))
+        return 0
     if args.command == "reconcile":
         with coordinator_lock(lock_path):
             results = controller.reconcile_all()
@@ -106,8 +112,9 @@ def main(argv=None):
     with coordinator_lock(lock_path):
         while True:
             controller.reconcile_all()
-            print(json.dumps({"polled_at": time.time(), "summary": _summary(state)},
-                             sort_keys=True), flush=True)
+            dispatch = controller.dispatch_ready()
+            print(json.dumps({"polled_at": time.time(), "dispatch": dispatch,
+                              "summary": _summary(state)}, sort_keys=True), flush=True)
             time.sleep(args.poll_seconds)
 
 

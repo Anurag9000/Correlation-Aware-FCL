@@ -18,6 +18,7 @@ import time
 
 
 LIVE_STATES = ("claimed", "running", "unknown", "collecting")
+GPU_RESERVED_STATES = ("claimed", "running", "unknown")
 TERMINAL_STATES = ("completed", "failed")
 
 
@@ -124,12 +125,14 @@ class CoordinatorState:
                     gpu_index INTEGER NOT NULL,
                     remote_dir TEXT NOT NULL,
                     worker_pid INTEGER,
+                    worker_process_ids_json TEXT NOT NULL DEFAULT '[]',
                     state TEXT NOT NULL,
                     started_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     heartbeat_at REAL,
                     exit_code INTEGER,
                     artifact_manifest_json TEXT,
+                    resource_profile_json TEXT NOT NULL DEFAULT '{}',
                     local_result_dir TEXT,
                     error TEXT,
                     UNIQUE(job_id, attempt_no)
@@ -147,13 +150,15 @@ class CoordinatorState:
                     ON attempts(job_id)
                     WHERE state IN ('claimed','running','unknown','collecting');
             """)
-            gpu_index = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
-                                   ("one_live_attempt_per_gpu",)).fetchone()
-            if gpu_index and "collecting" in gpu_index["sql"]:
+            old_gpu_index = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                                       ("one_live_attempt_per_gpu",)).fetchone()
+            if old_gpu_index:
                 db.execute("DROP INDEX one_live_attempt_per_gpu")
-            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_live_attempt_per_gpu
-                ON attempts(host,gpu_uuid)
-                WHERE state IN ('claimed','running','unknown')""")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(attempts)")}
+            if "resource_profile_json" not in columns:
+                db.execute("ALTER TABLE attempts ADD COLUMN resource_profile_json TEXT NOT NULL DEFAULT '{}'")
+            if "worker_process_ids_json" not in columns:
+                db.execute("ALTER TABLE attempts ADD COLUMN worker_process_ids_json TEXT NOT NULL DEFAULT '[]'")
             identity_json = canonical_json(self.identity)
             prior = db.execute("SELECT identity_json FROM campaign WHERE singleton=1").fetchone()
             if prior and prior["identity_json"] != identity_json:
@@ -178,33 +183,71 @@ class CoordinatorState:
                     self._event(db, job_id, None, None, initial,
                                 {"observation": "job registered", "signature": signature}, time.time())
 
-    def claim(self, job_id, host, gpu_uuid, gpu_index, remote_dir):
-        """Atomically reserve one job and one physical GPU for a new attempt."""
+    def claim(self, job_id, host, gpu_uuid, gpu_index, remote_dir, resource_profile):
+        """Atomically reserve one job and its measured host/GPU resources."""
         if job_id not in self.jobs:
             raise KeyError(job_id)
         if not host or not gpu_uuid or int(gpu_index) < 0:
             raise ValueError("A claim requires a host, physical GPU UUID, and nonnegative index")
+        if not isinstance(resource_profile, dict):
+            raise ValueError("A fresh VRAM snapshot and measured peak profile are required for every claim")
+        snapshot = resource_profile.get("snapshot")
+        if (not isinstance(snapshot, dict) or snapshot.get("host") != host
+                or snapshot.get("gpu_uuid") != gpu_uuid or int(snapshot.get("index", -1)) != int(gpu_index)):
+            raise ValueError("VRAM snapshot identity does not match the claimed host/GPU")
+        host_snapshot = resource_profile.get("host_snapshot")
+        if not isinstance(host_snapshot, dict) or host_snapshot.get("host") != host:
+            raise ValueError("Fresh host RAM/disk snapshot identity does not match the claimed host")
         now = time.time()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT state FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if row["state"] not in ("ready", "failed"):
                 raise RuntimeError(f"Job cannot be claimed from state {row['state']}: {job_id}")
+            from .resource_admission import evaluate_gpu_candidate
+            marks = ",".join("?" for _ in GPU_RESERVED_STATES)
+            active_rows = db.execute(
+                f"SELECT * FROM attempts WHERE host=? AND gpu_uuid=? AND state IN ({marks})",
+                (host, gpu_uuid, *GPU_RESERVED_STATES),
+            ).fetchall()
+            active_attempts = [self._attempt_dict(item) for item in active_rows]
+            decision = evaluate_gpu_candidate(
+                snapshot, active_attempts,
+                resource_profile.get("peak_profile"),
+                resource_profile.get("safety_margin_mib", 0),
+            )
+            if not decision["admitted"]:
+                raise RuntimeError(f"GPU admission denied for {job_id}: {decision['reason']}; "
+                                   f"details={decision}")
+            host_rows = db.execute(
+                f"SELECT * FROM attempts WHERE host=? AND state IN ({','.join('?' for _ in LIVE_STATES)})",
+                (host, *LIVE_STATES),
+            ).fetchall()
+            host_attempts = [self._attempt_dict(item) for item in host_rows]
+            from .resource_admission import evaluate_host_candidate
+            host_decision = evaluate_host_candidate(
+                host_snapshot, host_attempts, resource_profile["peak_profile"])
+            if not host_decision["admitted"]:
+                raise RuntimeError(f"Host admission denied for {job_id}: {host_decision['reason']}; "
+                                   f"details={host_decision}")
+            decision["host"] = host_decision
             attempt_no = db.execute("SELECT COALESCE(MAX(attempt_no),0)+1 FROM attempts WHERE job_id=?",
                                     (job_id,)).fetchone()[0]
             attempt_id = f"{job_id}.attempt_{attempt_no:04d}"
             try:
                 db.execute("""INSERT INTO attempts
-                    (attempt_id,job_id,attempt_no,host,gpu_uuid,gpu_index,remote_dir,state,started_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (attempt_id,job_id,attempt_no,host,gpu_uuid,gpu_index,remote_dir,state,started_at,updated_at,
+                     resource_profile_json)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                     (attempt_id, job_id, attempt_no, host, gpu_uuid, int(gpu_index),
-                     str(remote_dir), "claimed", now, now))
+                     str(remote_dir), "claimed", now, now, canonical_json(resource_profile)))
             except sqlite3.IntegrityError as exc:
                 raise RuntimeError("Job or physical GPU already has an active claim") from exc
             db.execute("UPDATE jobs SET state='claimed',updated_at=? WHERE job_id=?", (now, job_id))
             self._event(db, job_id, attempt_id, row["state"], "claimed", {
                 "host": host, "gpu_uuid": gpu_uuid, "gpu_index": int(gpu_index),
                 "remote_dir": str(remote_dir), "attempt_no": attempt_no,
+                "resource_profile": resource_profile, "admission": decision,
             }, now)
             db.execute("COMMIT")
         return self.attempt(attempt_id)
@@ -222,6 +265,22 @@ class CoordinatorState:
                        (str(remote_dir), now, attempt_id))
             self._event(db, row["job_id"], attempt_id, "claimed", "claimed",
                         {"remote_dir_pinned": str(remote_dir)}, now)
+            db.execute("COMMIT")
+
+    def set_worker_process_ids(self, attempt_id, process_ids):
+        process_ids = sorted({int(pid) for pid in process_ids if int(pid) > 0})
+        now = time.time()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT job_id,state FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            if row["state"] not in GPU_RESERVED_STATES:
+                raise RuntimeError(f"Cannot update GPU worker process set in state {row['state']}")
+            db.execute("UPDATE attempts SET worker_process_ids_json=?,updated_at=? WHERE attempt_id=?",
+                       (canonical_json(process_ids), now, attempt_id))
+            self._event(db, row["job_id"], attempt_id, row["state"], row["state"],
+                        {"worker_process_ids": process_ids}, now)
             db.execute("COMMIT")
 
     def transition(self, attempt_id, state, *, worker_pid=None, remote_dir=None, heartbeat_at=None,
@@ -316,9 +375,10 @@ class CoordinatorState:
     @staticmethod
     def _attempt_dict(row):
         value = dict(row)
-        for key in ("artifact_manifest_json",):
+        for key in ("artifact_manifest_json", "resource_profile_json", "worker_process_ids_json"):
             raw = value.pop(key)
-            value["artifact_manifest"] = json.loads(raw) if raw else None
+            output_key = key.removesuffix("_json")
+            value[output_key] = json.loads(raw) if raw else None
         return value
 
     def attempts(self, job_id=None):

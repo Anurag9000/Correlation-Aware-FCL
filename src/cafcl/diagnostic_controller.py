@@ -36,8 +36,38 @@ class CampaignController:
         """Claim before SSH; any ambiguous launch is retained as unknown."""
         host = self.hosts[host_name]
         gpu_index, gpu_uuid = int(gpu["index"]), str(gpu["uuid"])
+        job = self.state.jobs[job_id]
+        peak_profile = host.get("resource_profiles", {}).get(job.get("binding"))
+        if peak_profile is None:
+            raise RuntimeError(f"No measured VRAM profile for job binding {job.get('binding')!r} on {host_name}")
+        from .resource_admission import validate_peak_profile
+        expected_peak = validate_peak_profile(peak_profile)
+        worker = self._workers[host_name]
+        for running in self.state.live_attempts():
+            if running["host"] == host_name and running.get("worker_pid") is not None:
+                pids = worker.process_tree_pids(running["worker_pid"])
+                self.state.set_worker_process_ids(running["attempt_id"], pids)
+        snapshot = worker.gpu_snapshot(gpu_index)
+        if snapshot.get("gpu_uuid") != gpu_uuid:
+            raise RuntimeError(f"Physical GPU changed at {host_name}:{gpu_index}: "
+                               f"{snapshot.get('gpu_uuid')} != {gpu_uuid}")
+        if snapshot.get("name") != peak_profile["hardware_model"]:
+            raise RuntimeError(f"Measured VRAM profile hardware mismatch: "
+                               f"{peak_profile['hardware_model']} != {snapshot.get('name')}")
+        snapshot["host"] = host_name
+        active_host_attempts = [item for item in self.state.live_attempts()
+                                 if item["host"] == host_name]
+        host_snapshot = worker.host_resource_snapshot(
+            host_name, host["remote_output_root"], active_host_attempts)
+        resource_profile = {
+            "peak_profile": peak_profile,
+            "expected_peak_mib": expected_peak,
+            "safety_margin_mib": float(peak_profile.get("safety_margin_mib", 0)),
+            "snapshot": snapshot,
+            "host_snapshot": host_snapshot,
+        }
         attempt = self.state.claim(job_id, host_name, gpu_uuid, gpu_index,
-                                   self._remote_attempt_root(host, "pending"))
+                                   self._remote_attempt_root(host, "pending"), resource_profile)
         remote_root = self._remote_attempt_root(host, attempt["attempt_id"])
         self.state.set_remote_dir(attempt["attempt_id"], remote_root)
         attempt = self.state.attempt(attempt["attempt_id"])
@@ -55,11 +85,12 @@ class CampaignController:
                 "gpu_index": gpu_index,
                 "gpu_uuid": gpu_uuid,
             }
-            pid, remote_root = self._workers[host_name].launch(
+            pid, remote_root = worker.launch(
                 config, job_file, self.input_root)
             # Persist actual remote path and PID immediately after launch.
             self.state.transition(attempt["attempt_id"], "running", worker_pid=pid,
                                   remote_dir=remote_root)
+            self.state.set_worker_process_ids(attempt["attempt_id"], [pid])
             return self.state.attempt(attempt["attempt_id"])
         except BaseException as exc:
             current = self.state.attempt(attempt["attempt_id"])
@@ -153,6 +184,79 @@ class CampaignController:
 
     def reconcile_all(self):
         return [self.reconcile(item["attempt_id"]) for item in self.state.live_attempts()]
+
+    def dispatch_ready(self):
+        """Fill currently measured host/GPU capacity, retrying failed jobs first.
+
+        Every actual placement is still freshly measured and transactionally
+        admitted by ``launch``. An ambiguous claimed attempt is never retried
+        onto another device in this pass.
+        """
+        inventory = {}
+        inventory_errors = {}
+        for host_name, worker in self._workers.items():
+            try:
+                inventory[host_name] = worker.gpu_inventory()
+            except (OSError, RuntimeError, ValueError) as exc:
+                inventory_errors[host_name] = repr(exc)
+
+        ready = self.state.ready_jobs()
+        attempts = self.state.attempts()
+        prior_attempts = {job_id: sum(row["job_id"] == job_id for row in attempts)
+                          for job_id in ready}
+
+        def scheduling_key(job_id):
+            job = self.state.jobs[job_id]
+            peaks = []
+            for host in self.hosts.values():
+                profile = host.get("resource_profiles", {}).get(job.get("binding"))
+                if profile:
+                    try:
+                        from .resource_admission import validate_peak_profile
+                        peaks.append(validate_peak_profile(profile))
+                    except ValueError:
+                        pass
+            return (0 if prior_attempts[job_id] else 1, -max(peaks, default=0), job_id)
+
+        ready.sort(key=scheduling_key)
+        launched, blocked = [], {}
+        for job_id in ready:
+            job = self.state.jobs[job_id]
+            candidates = []
+            for host_name, devices in inventory.items():
+                host = self.hosts[host_name]
+                profile = host.get("resource_profiles", {}).get(job.get("binding"))
+                if profile is None:
+                    continue
+                for device in devices:
+                    if device.get("name") == profile.get("hardware_model"):
+                        candidates.append((host_name, device))
+            candidates.sort(key=lambda item: (-item[1].get("total_mib", 0),
+                                               item[0], item[1].get("index", -1)))
+            if not candidates:
+                blocked[job_id] = "no reachable GPU with a measured profile for this binding"
+                continue
+            last_error = None
+            attempted_count = prior_attempts[job_id]
+            for host_name, device in candidates:
+                try:
+                    result = self.launch(job_id, host_name,
+                                         {**device, "uuid": device["gpu_uuid"]})
+                    launched.append(result)
+                    last_error = None
+                    break
+                except (OSError, RuntimeError, ValueError) as exc:
+                    last_error = repr(exc)
+                    new_attempts = [a for a in self.state.attempts(job_id)
+                                    if a["attempt_no"] > attempted_count]
+                    if new_attempts:
+                        # A claim/launch may be live even if SSH returned an
+                        # error. Keep it reserved and do not duplicate it.
+                        blocked[job_id] = f"attempt retained for reconciliation: {last_error}"
+                        break
+            else:
+                blocked[job_id] = last_error or "no admissible host/GPU placement"
+        return {"inventory_errors": inventory_errors, "launched": launched, "blocked": blocked}
 
     def snapshot(self, path):
         self.state.snapshot(path)

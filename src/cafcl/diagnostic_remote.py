@@ -6,6 +6,7 @@ or decide that a missing heartbeat permits a retry.
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 from pathlib import Path
@@ -107,6 +108,129 @@ class SSHRemoteWorker:
                     and "cafcl.diagnostic_worker" in command and attempt_id in command):
                 matches.append(int(fields[0]))
         return matches
+
+    def process_tree_pids(self, root_pid):
+        """Return the worker PID and its descendants from the remote process table."""
+        root_pid = int(root_pid)
+        result = self._ssh("ps -eo pid=,ppid=", check=True)
+        parents = {}
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+                parents[int(fields[0])] = int(fields[1])
+        descendants = {root_pid} if root_pid in parents else set()
+        while True:
+            children = {pid for pid, parent in parents.items() if parent in descendants}
+            updated = descendants | children
+            if updated == descendants:
+                return sorted(descendants)
+            descendants = updated
+
+    def gpu_inventory(self):
+        """Read all device capacities and process VRAM without utilization telemetry."""
+        gpu_result = self._ssh(
+            "nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,memory.free "
+            "--format=csv,noheader,nounits", check=True)
+        devices = {}
+        for row in csv.reader(gpu_result.stdout.splitlines(), skipinitialspace=True):
+            if len(row) != 6:
+                continue
+            try:
+                index = int(row[0].strip())
+                total, used, free = (int(row[i].strip()) for i in (3, 4, 5))
+            except ValueError:
+                continue
+            devices[index] = {"index": index, "gpu_uuid": row[1].strip(),
+                              "name": row[2].strip(), "total_mib": total,
+                              "used_mib": used, "free_mib": free,
+                              "process_memory_mib": {}}
+        app_result = self._ssh(
+            "nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory "
+            "--format=csv,noheader,nounits", check=False)
+        if app_result.returncode == 0:
+            for row in csv.reader(app_result.stdout.splitlines(), skipinitialspace=True):
+                if len(row) != 3:
+                    continue
+                try:
+                    pid = int(row[1].strip())
+                    memory_mib = float(row[2].strip())
+                except ValueError:
+                    continue
+                device = next((d for d in devices.values() if d["gpu_uuid"] == row[0].strip()), None)
+                if device is not None:
+                    device["process_memory_mib"][str(pid)] = (
+                        device["process_memory_mib"].get(str(pid), 0.0) + memory_mib)
+        hostname = self._ssh("hostname", check=True).stdout.strip()
+        captured_at = time.time()
+        for device in devices.values():
+            device.update(hostname=hostname, captured_at=captured_at)
+        return [devices[index] for index in sorted(devices)]
+
+    def gpu_snapshot(self, gpu_index):
+        inventory = {device["index"]: device for device in self.gpu_inventory()}
+        try:
+            return inventory[int(gpu_index)]
+        except KeyError:
+            raise RuntimeError(f"Remote GPU index {gpu_index} is absent from nvidia-smi") from None
+
+    def host_resource_snapshot(self, host_name, disk_path, active_attempts=()):
+        """Measure host RAM and output-filesystem capacity plus active attempt use.
+
+        PSS is collected for process-tree PIDs supplied by the coordinator. Attempt
+        directory sizes are measured without following symlinks, so active output
+        is not charged twice when its expected peak is reserved.
+        """
+        root = self._remote_path(disk_path)
+        self._ssh("mkdir -p -- " + shlex.quote(root), check=True)
+        pids = sorted({int(pid) for attempt in active_attempts
+                       for pid in ([*attempt.get("worker_process_ids", [])] +
+                                   ([attempt["worker_pid"]] if attempt.get("worker_pid") else []))
+                       if int(pid) > 0})
+        dirs = {attempt["attempt_id"]: self._remote_path(attempt["remote_dir"])
+                for attempt in active_attempts}
+        script = r'''import json, os, sys
+root, pids, dirs = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
+mem = {}
+with open('/proc/meminfo') as f:
+    for line in f:
+        if line.startswith(('MemTotal:', 'MemAvailable:')):
+            k, v = line.split(':', 1); mem[k] = int(v.strip().split()[0]) / 1024.0
+pss = {}
+for pid in pids:
+    try:
+        with open('/proc/%s/smaps_rollup' % pid) as f:
+            pss[str(pid)] = next(float(line.split()[1]) / 1024.0 for line in f if line.startswith('Pss:'))
+    except (OSError, StopIteration, ValueError):
+        pass
+attempt_bytes = {}
+for attempt_id, path in dirs.items():
+    total = 0
+    try:
+        for base, names, files in os.walk(path, followlinks=False):
+            names[:] = [n for n in names if not os.path.islink(os.path.join(base, n))]
+            for name in files:
+                p = os.path.join(base, name)
+                try:
+                    if not os.path.islink(p): total += os.stat(p, follow_symlinks=False).st_size
+                except OSError: pass
+    except OSError: pass
+    attempt_bytes[attempt_id] = total
+st = os.statvfs(root)
+print(json.dumps({'ram_total_mib': mem['MemTotal'], 'ram_available_mib': mem['MemAvailable'],
+ 'process_pss_mib': pss, 'disk_total_bytes': st.f_blocks * st.f_frsize,
+ 'disk_used_bytes': (st.f_blocks - st.f_bfree) * st.f_frsize,
+ 'disk_available_bytes': st.f_bavail * st.f_frsize, 'attempt_dir_bytes': attempt_bytes}))'''
+        encoded_pids = json.dumps(pids, separators=(",", ":"))
+        encoded_dirs = json.dumps(dirs, separators=(",", ":"))
+        result = self._ssh("python3 -c " + shlex.quote(script) + " " +
+                           shlex.quote(root) + " " + shlex.quote(encoded_pids) + " " +
+                           shlex.quote(encoded_dirs), check=True)
+        try:
+            snapshot = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Remote host resource snapshot returned invalid JSON") from exc
+        snapshot.update(host=host_name, captured_at=time.time())
+        return snapshot
 
     def collect(self, status, destination, expected_manifest):
         """Copy to a fresh staging directory and verify the complete file set."""

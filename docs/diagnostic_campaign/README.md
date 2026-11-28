@@ -55,10 +55,38 @@ The host JSON contains no credentials, only paths and targets, for example:
     "repo_path": "/home/user/Projects/Correlation-Aware-FCL",
     "python_path": "/home/user/.venvs/cafcl/bin/python",
     "data_root": "/datasets/cifar",
-    "remote_output_root": "/scratch/cafcl/coordinator"
+    "remote_output_root": "/scratch/cafcl/coordinator",
+    "resource_profiles": {
+      "stationary_reference": {
+        "profile_id": "replace-with-verified-profile-id",
+        "expected_peak_mib": 0,
+        "measured_peak_mib": 0,
+        "measured_job_id": "replace-with-smoke-run-id",
+        "source_commit": "replace-with-full-40-character-git-sha",
+        "hardware_model": "replace-with-exact-gpu-model",
+        "source_artifact_sha256": "replace-with-verified-64-character-sha256",
+        "measurement_type": "per_process_nvidia_smi_peak",
+        "sampling_interval_seconds": 1,
+        "safety_margin_mib": 0,
+        "expected_host_ram_mib": 0,
+        "measured_host_ram_mib": 0,
+        "safety_margin_host_ram_mib": 0,
+        "expected_output_disk_bytes": 0,
+        "measured_output_disk_bytes": 0,
+        "safety_margin_output_disk_bytes": 0
+      }
+    }
   }
 }
 ```
+
+The example profile is deliberately unusable until replaced with a measured
+smoke receipt, positive expected peaks, and measured RAM/disk values. At
+admission the controller takes fresh GPU, host RAM, and output-filesystem
+snapshots, records worker process trees and attempt-directory use, and
+transactionally checks external use plus active and candidate peak reservations
+with safety margins. It can admit multiple measured jobs on one GPU when all
+GPU and host projections fit. A job without a binding profile stays unlaunched.
 
 Initialize an isolated coordinator ledger, inspect it, and reconcile existing
 remote attempts with commands like:
@@ -74,14 +102,26 @@ PYTHONPATH=src python -m cafcl.diagnostic_control reconcile \
   --result-root runs/diagnostic_campaign/verified
 ```
 
-An explicit `launch` command requires a physical GPU index and UUID and must
-only be used after the operator has independently established resource
-capacity and all release gates are open. This prototype does not yet collect
-live cross-host VRAM/RAM/disk telemetry or calculate measured peak-growth
-admission, does not replace the existing local `run_suite`, and has not yet
-passed an actual Mtech/V100 SSH failure-injection campaign. The focused fake
-transport and worker tests prove local claim/restart/receipt invariants only;
-they do not establish production readiness.
+After verifying the production release gate and supplying measured profiles
+for each eligible job binding, `dispatch` fills available capacity once. It
+prioritizes failed attempts, then larger profiled jobs, and leaves jobs without
+a matching reachable profile or safe placement queued. `supervise` reconciles
+and dispatches at each configured poll interval (30 minutes by default).
+
+```bash
+PYTHONPATH=src python -m cafcl.diagnostic_control dispatch \
+  --database runs/diagnostic_campaign/coordinator.sqlite3 --allow-reconstruction \
+  --hosts configs/diagnostic_campaign/hosts.json \
+  --result-root runs/diagnostic_campaign/verified
+```
+
+An explicit `launch` command requires a physical GPU index and UUID and a
+measured binding profile. The controller checks GPU, host RAM, and output disk
+capacity itself. The remote dispatcher is separate from the existing local
+`run_suite`; it has not yet passed an actual Mtech/V100 SSH failure-injection
+campaign. The fake transport tests cover local
+claims, resource projection, restart/process reconciliation, worker receipts,
+and artifact integrity; they do not establish production readiness.
 
 ## Results
 

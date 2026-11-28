@@ -1,5 +1,6 @@
 import json
 import shutil
+import time
 
 import pytest
 
@@ -12,6 +13,25 @@ class FakeWorker:
         self.tmp_path = tmp_path
         self.status = {}
         self.pids = []
+
+    def gpu_snapshot(self, index):
+        return {"index": index, "gpu_uuid": "GPU-0", "name": "Test GPU",
+                "total_mib": 10000, "used_mib": 1000, "free_mib": 9000,
+                "process_memory_mib": {}, "captured_at": time.time(),
+                "hostname": "test-host"}
+
+    def gpu_inventory(self):
+        return [self.gpu_snapshot(0)]
+
+    def process_tree_pids(self, root_pid):
+        return [root_pid]
+
+    def host_resource_snapshot(self, host_name, disk_path, active_attempts=()):
+        return {"host": host_name, "ram_total_mib": 64000, "ram_available_mib": 60000,
+                "process_pss_mib": {}, "disk_total_bytes": 100 * 1024 ** 3,
+                "disk_used_bytes": 10 * 1024 ** 3, "disk_available_bytes": 90 * 1024 ** 3,
+                "attempt_dir_bytes": {item["attempt_id"]: 0 for item in active_attempts},
+                "captured_at": time.time()}
 
     def launch(self, config, job_spec, local_config_dir):
         self.status[config["attempt_id"]] = None
@@ -39,10 +59,24 @@ def setup_controller(tmp_path):
     identity = {"git_commit": "a" * 40, "ledger_sha256": "b" * 64}
     state = CoordinatorState(tmp_path / "state.sqlite3", identity, jobs)
     remote = FakeWorker(tmp_path)
+    profile = {
+        "profile_id": "test-profile-v1", "expected_peak_mib": 6000,
+        "measured_peak_mib": 6000, "measured_job_id": "SMOKE-A",
+        "source_commit": "a" * 40, "hardware_model": "Test GPU",
+        "source_artifact_sha256": "b" * 64,
+        "measurement_type": "per_process_nvidia_smi_peak",
+        "sampling_interval_seconds": 1, "safety_margin_mib": 500,
+        "expected_host_ram_mib": 2048, "measured_host_ram_mib": 1024,
+        "safety_margin_host_ram_mib": 1024,
+        "expected_output_disk_bytes": 1024 ** 3,
+        "measured_output_disk_bytes": 512 * 1024 ** 2,
+        "safety_margin_output_disk_bytes": 512 * 1024 ** 2,
+    }
     controller = CampaignController(
         state,
         {"mtech": {"repo_path": "/repo", "python_path": "/venv/bin/python",
-                   "data_root": "/data", "remote_output_root": "/results", "worker": remote}},
+                   "data_root": "/data", "remote_output_root": "/results", "worker": remote,
+                   "resource_profiles": {"stationary_reference": profile}}},
         tmp_path / "inputs", tmp_path / "verified",
     )
     return controller, remote, state
@@ -69,6 +103,20 @@ def test_controller_collects_and_verifies_remote_terminal_receipt(tmp_path, monk
     assert state.events("A")[-1]["to_state"] == "completed"
 
 
+def test_dispatch_fills_only_measured_gpu_capacity(tmp_path):
+    controller, remote, state = setup_controller(tmp_path)
+    state = CoordinatorState(tmp_path / "dispatch.sqlite3", state.identity,
+                             [{"job_id": "A", "family": "FL", "binding": "stationary_reference",
+                               "rounds_per_stage": 1, "clients": 1},
+                              {"job_id": "B", "family": "FL", "binding": "stationary_reference",
+                               "rounds_per_stage": 1, "clients": 1}])
+    controller.state = state
+    result = controller.dispatch_ready()
+    assert [item["job_id"] for item in result["launched"]] == ["A"]
+    assert "projected peak exceeds GPU capacity" in result["blocked"]["B"]
+    assert [item["job_id"] for item in state.live_attempts()] == ["A"]
+
+
 def test_unreachable_worker_keeps_job_and_physical_gpu_claimed(tmp_path):
     controller, remote, state = setup_controller(tmp_path)
     attempt = controller.launch("A", "mtech", {"index": 0, "uuid": "GPU-0"})
@@ -81,7 +129,26 @@ def test_unreachable_worker_keeps_job_and_physical_gpu_claimed(tmp_path):
     assert result["state"] == "unknown"
     assert "A" not in state.ready_jobs()
     with pytest.raises(RuntimeError, match="unknown"):
-        state.claim("A", "v100", "GPU-1", 0, "/another/attempt")
+        state.claim("A", "v100", "GPU-1", 0, "/another/attempt", {
+            "peak_profile": {"profile_id": "p", "expected_peak_mib": 1,
+                             "measured_peak_mib": 1, "measured_job_id": "m",
+                             "source_commit": "a" * 40, "hardware_model": "Test",
+                             "source_artifact_sha256": "b" * 64,
+                             "measurement_type": "per_process_nvidia_smi_peak",
+                             "sampling_interval_seconds": 1,
+                             "expected_host_ram_mib": 2, "measured_host_ram_mib": 1,
+                             "safety_margin_host_ram_mib": 0,
+                             "expected_output_disk_bytes": 2, "measured_output_disk_bytes": 1,
+                             "safety_margin_output_disk_bytes": 0},
+            "snapshot": {"host": "v100", "gpu_uuid": "GPU-1", "index": 0,
+                         "total_mib": 10000, "used_mib": 1000, "free_mib": 9000,
+                         "process_memory_mib": {}, "captured_at": time.time()},
+            "host_snapshot": {"host": "v100", "ram_total_mib": 100,
+                              "ram_available_mib": 90, "process_pss_mib": {},
+                              "disk_total_bytes": 100, "disk_used_bytes": 10,
+                              "disk_available_bytes": 90, "attempt_dir_bytes": {},
+                              "captured_at": time.time()},
+        })
 
 
 def test_worker_receipt_from_other_job_is_not_accepted(tmp_path):

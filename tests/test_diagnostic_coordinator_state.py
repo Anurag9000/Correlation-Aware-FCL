@@ -2,6 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+import time
 
 import pytest
 
@@ -23,19 +24,57 @@ def state(tmp_path, jobs=None, identity=None):
                            jobs or [job("A"), job("B"), job("CF", "reserved")])
 
 
+def profile(host, gpu_uuid, index=0, peak_mib=6000, used_mib=1000, total_mib=10000,
+            safety_mib=500, processes=None):
+    return {
+        "peak_profile": {
+            "profile_id": "test-profile-v1", "expected_peak_mib": peak_mib,
+            "measured_peak_mib": peak_mib, "measured_job_id": "synthetic-test",
+            "source_commit": "a" * 40, "hardware_model": "Test GPU",
+            "source_artifact_sha256": "b" * 64,
+            "measurement_type": "per_process_nvidia_smi_peak",
+            "sampling_interval_seconds": 1,
+            "expected_host_ram_mib": 2048, "measured_host_ram_mib": 1024,
+            "safety_margin_host_ram_mib": 1024,
+            "expected_output_disk_bytes": 1024 ** 3,
+            "measured_output_disk_bytes": 512 * 1024 ** 2,
+            "safety_margin_output_disk_bytes": 512 * 1024 ** 2,
+        },
+        "safety_margin_mib": safety_mib,
+        "snapshot": {
+            "host": host, "gpu_uuid": gpu_uuid, "index": index,
+            "total_mib": total_mib, "used_mib": used_mib,
+            "free_mib": total_mib - used_mib,
+            "process_memory_mib": processes or {}, "captured_at": time.time(),
+        },
+        "host_snapshot": {
+            "host": host, "ram_total_mib": 64000, "ram_available_mib": 60000,
+            "process_pss_mib": {}, "disk_total_bytes": 100 * 1024 ** 3,
+            "disk_used_bytes": 10 * 1024 ** 3, "disk_available_bytes": 90 * 1024 ** 3,
+            "attempt_dir_bytes": {}, "captured_at": time.time(),
+        },
+    }
+
+
+def claim(coordinator, job_id, host, gpu_uuid, gpu_index, remote_dir, **kwargs):
+    return coordinator.claim(job_id, host, gpu_uuid, gpu_index, remote_dir,
+                             profile(host, gpu_uuid, gpu_index, **kwargs))
+
+
 def test_claims_are_atomic_per_job_and_physical_gpu(tmp_path):
     coordinator = state(tmp_path)
     barrier = Barrier(2)
 
-    def claim(job_id):
+    def concurrent_claim(job_id):
         barrier.wait()
         try:
-            return coordinator.claim(job_id, "mtech", "GPU-0", 0, f"/remote/{job_id}")["attempt_id"]
+            return claim(coordinator, job_id, "mtech", "GPU-0", 0,
+                         f"/remote/{job_id}")["attempt_id"]
         except RuntimeError:
             return "rejected"
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(claim, ("A", "B")))
+        results = list(pool.map(concurrent_claim, ("A", "B")))
     assert sum(value != "rejected" for value in results) == 1
     assert sum(value == "rejected" for value in results) == 1
     assert len(coordinator.live_attempts()) == 1
@@ -43,23 +82,23 @@ def test_claims_are_atomic_per_job_and_physical_gpu(tmp_path):
 
 def test_restart_reconciles_live_attempt_and_unknown_blocks_reassignment(tmp_path):
     coordinator = state(tmp_path)
-    attempt = coordinator.claim("A", "mtech", "GPU-0", 0, "/remote/A/attempt_0001")
+    attempt = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A/attempt_0001")
     coordinator.transition(attempt["attempt_id"], "running", worker_pid=713)
     restarted = state(tmp_path)
     assert [x["attempt_id"] for x in restarted.live_attempts()] == [attempt["attempt_id"]]
     assert "A" not in restarted.ready_jobs()
     restarted.transition(attempt["attempt_id"], "unknown", error="SSH unavailable")
     with pytest.raises(RuntimeError, match="unknown"):
-        restarted.claim("A", "v100", "GPU-1", 0, "/remote/A/attempt_0002")
+        claim(restarted, "A", "v100", "GPU-1", 0, "/remote/A/attempt_0002")
     assert restarted.attempt(attempt["attempt_id"])["state"] == "unknown"
 
 
 def test_failed_attempt_retries_with_new_id_and_preserves_history(tmp_path):
     coordinator = state(tmp_path)
-    first = coordinator.claim("A", "mtech", "GPU-0", 0, "/remote/A/attempt_0001")
+    first = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A/attempt_0001")
     coordinator.transition(first["attempt_id"], "running", worker_pid=17)
     coordinator.transition(first["attempt_id"], "failed", exit_code=9, error="worker failed")
-    second = coordinator.claim("A", "v100", "GPU-1", 0, "/remote/A/attempt_0002")
+    second = claim(coordinator, "A", "v100", "GPU-1", 0, "/remote/A/attempt_0002")
     assert second["attempt_id"] == "A.attempt_0002"
     assert [x["state"] for x in coordinator.attempts("A")] == ["failed", "claimed"]
     coordinator.transition(second["attempt_id"], "running", worker_pid=18)
@@ -90,7 +129,7 @@ def test_campaign_identity_and_reserved_slots_fail_closed(tmp_path):
     with pytest.raises(RuntimeError, match="execution options changed"):
         state(tmp_path, identity={"git_commit": "c" * 40, "ledger_sha256": "b" * 64})
     with pytest.raises(RuntimeError, match="reserved"):
-        coordinator.claim("CF", "mtech", "GPU-0", 0, "/remote/CF")
+        claim(coordinator, "CF", "mtech", "GPU-0", 0, "/remote/CF")
 
 
 def test_unbound_specification_is_not_executable(tmp_path):
@@ -100,18 +139,30 @@ def test_unbound_specification_is_not_executable(tmp_path):
     )
     assert coordinator.job_rows()[0]["state"] == "blocked_spec"
     with pytest.raises(RuntimeError, match="blocked_spec"):
-        coordinator.claim("UNBOUND", "mtech", "GPU-0", 0, "/remote/UNBOUND")
+        claim(coordinator, "UNBOUND", "mtech", "GPU-0", 0, "/remote/UNBOUND")
 
 
 def test_artifact_collection_releases_gpu_but_keeps_job_claim(tmp_path):
     coordinator = state(tmp_path)
-    attempt = coordinator.claim("A", "mtech", "GPU-0", 0, "/remote/A")
+    attempt = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A")
     coordinator.transition(attempt["attempt_id"], "running")
     coordinator.transition(attempt["attempt_id"], "collecting")
-    other = coordinator.claim("B", "mtech", "GPU-0", 0, "/remote/B")
+    other = claim(coordinator, "B", "mtech", "GPU-0", 0, "/remote/B")
     assert other["state"] == "claimed"
     with pytest.raises(RuntimeError, match="claimed"):
-        coordinator.claim("A", "v100", "GPU-1", 0, "/remote/A/retry")
+        claim(coordinator, "A", "v100", "GPU-1", 0, "/remote/A/retry")
+
+
+def test_measured_vram_reservations_allow_safe_gpu_concurrency(tmp_path):
+    coordinator = state(tmp_path, jobs=[job("A"), job("B"), job("C"), job("CF", "reserved")])
+    first = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A",
+                  peak_mib=3500, used_mib=1000, total_mib=10000)
+    second = claim(coordinator, "B", "mtech", "GPU-0", 0, "/remote/B",
+                   peak_mib=3500, used_mib=1000, total_mib=10000)
+    assert first["state"] == second["state"] == "claimed"
+    with pytest.raises(RuntimeError, match="projected peak exceeds"):
+        claim(coordinator, "C", "mtech", "GPU-0", 0, "/remote/C",
+              peak_mib=3500, used_mib=1000, total_mib=10000)
 
 
 def test_artifact_manifest_detects_mutation_and_extra_files(tmp_path):
