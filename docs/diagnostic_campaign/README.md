@@ -34,6 +34,55 @@ PYTHONPATH=src python -m cafcl.diagnostic_campaign status --all --allow-reconstr
 
 Without reconstruction opt-in, select `--family FL`, `MC`, `CM`, or `MO`, or use `--ready-only` to execute 71 independent reference jobs. `--wave 1`, `--family JR`, and `--job-id CC-001` filter the same canonical ledger. Reserved slots are skipped. The suite is sequential within each GPU job; client models are evaluated/trained sequentially using saved state, not simultaneous CUDA streams. The scheduler does not estimate VRAM or support multiple hosts sharing the same suite lock.
 
+## Durable cross-host controller (implementation under verification)
+
+`cafcl.diagnostic_control` provides a SQLite campaign ledger, append-only
+transition events, per-job and physical-GPU claims, attempt-specific SSH
+workers, restart reconciliation, and checksum-verified artifact collection.
+The controller is single-writer on the machine holding the SQLite database;
+remote workers use unique paths and atomic status/heartbeat receipts. An
+unreachable worker remains `unknown` and keeps its job/GPU claim until process
+and receipt evidence resolves it. Artifact collection does not retain the GPU
+reservation, but it keeps the run claim until verification completes.
+
+The SSH transport uses configured host aliases and the user's SSH agent/config.
+The host JSON contains no credentials, only paths and targets, for example:
+
+```json
+{
+  "mtech": {
+    "ssh_target": "mtech-cafcl",
+    "repo_path": "/home/user/Projects/Correlation-Aware-FCL",
+    "python_path": "/home/user/.venvs/cafcl/bin/python",
+    "data_root": "/datasets/cifar",
+    "remote_output_root": "/scratch/cafcl/coordinator"
+  }
+}
+```
+
+Initialize an isolated coordinator ledger, inspect it, and reconcile existing
+remote attempts with commands like:
+
+```bash
+PYTHONPATH=src python -m cafcl.diagnostic_control init \
+  --database runs/diagnostic_campaign/coordinator.sqlite3 --allow-reconstruction
+PYTHONPATH=src python -m cafcl.diagnostic_control status \
+  --database runs/diagnostic_campaign/coordinator.sqlite3 --allow-reconstruction
+PYTHONPATH=src python -m cafcl.diagnostic_control reconcile \
+  --database runs/diagnostic_campaign/coordinator.sqlite3 --allow-reconstruction \
+  --hosts configs/diagnostic_campaign/hosts.json \
+  --result-root runs/diagnostic_campaign/verified
+```
+
+An explicit `launch` command requires a physical GPU index and UUID and must
+only be used after the operator has independently established resource
+capacity and all release gates are open. This prototype does not yet collect
+live cross-host VRAM/RAM/disk telemetry or calculate measured peak-growth
+admission, does not replace the existing local `run_suite`, and has not yet
+passed an actual Mtech/V100 SSH failure-injection campaign. The focused fake
+transport and worker tests prove local claim/restart/receipt invariants only;
+they do not establish production readiness.
+
 ## Results
 
 `runs/diagnostic_campaign/<family>/<job-id>/attempt_NNNN/` contains immutable job spec, commit/device provenance, status, logs, partition and schedule, metrics, diagnostics, checkpoints and terminal summary. The suite validates expected round count, sequential IDs, terminal summary identity, output files and final accuracy before completion. It writes central `suite_status.json`, `suite_status.csv`, `last_launch.json` and per-attempt `artifact_validation.json`. Job retries restart from scratch; this is not full-state mid-job continuation. An interrupted active lock must be cleared only after verifying its worker has stopped. Use a new output root for a new scientific source revision; configuration signatures separate reconstruction and diagnostic options.

@@ -1052,7 +1052,7 @@
       "finding_id": "NEW-011",
       "description": "Both scheduling paths remain single-host. The joint broker schedules local GPU IDs with node-local flock leases; the authoritative 152-slot diagnostic run_suite uses a local ThreadPoolExecutor, local output-root locks and local subprocesses. Current tests cover local exclusive leases and GPU gates, but do not establish cross-host atomic claims, coordinator restart recovery, stale-worker reconciliation, or collision-free attempt directories across Mtech and V100.",
       "classification": "multi_host_coordination_implementation_and_verification_gap",
-      "current_status": "single_host_schedulers_two_host_coordinator_absent",
+      "current_status": "local_sqlite_ssh_worker_prototype_added_end_to_end_and_resource_admission_unverified",
       "affected_source_locations": [
         "src/cafcl/diagnostic_campaign.py:130-280",
         "src/cafcl/joint/broker.py:1-180",
@@ -1070,11 +1070,17 @@
         "tests/test_diagnostic_campaign_recovery.py::test_retry_uses_a_separate_attempt_directory",
         "tests/test_diagnostic_campaign_recovery.py::test_zero_exit_without_artifacts_is_not_completed",
         "tests/test_diagnostic_campaign_recovery.py::test_duplicate_claim_is_rejected_while_worker_is_running",
-        "No cross-host diagnostic_campaign runner test is present."
+        "tests/test_diagnostic_coordinator_state.py (atomic job/GPU claims, restart, unknown state, retry history, event ledger, artifact checksums)",
+        "tests/test_diagnostic_controller.py (fake SSH collection, unreachable worker claim retention, receipt identity failure, process reconciliation)",
+        "tests/test_diagnostic_worker.py (worker receipt and source-revision failure)",
+        "No real Mtech/V100 SSH integration or resource-admission test is present."
       ],
-      "required_correction": "Implement or configure a coordinator with verified cross-host atomic claims, per-attempt identity and output isolation, durable controller recovery, resource reservations, stale-worker reconciliation, and checksum-verified artifacts; inject controller and worker failures across both hosts before production admission.",
+      "required_correction": "Exercise the new coordinator over actual SSH on both hosts, inject connection loss during startup and collection, verify remote process reconciliation and controller restart, add measured host/GPU capacity admission and worker peak-growth reservations, then connect it to the authoritative dispatch path before production admission.",
       "verification_evidence": [
         "Static inspection shows both run_suite and run_broker schedule local subprocesses and local GPU indices; no two-host coordinator integration or restart test was found in the repository test suite.",
+        "A SQLite controller, attempt-specific worker, SSH transport, receipt verification and local restart/failure tests are now present; 16 focused coordinator, controller, worker and SSH-adapter tests passed on 2026-11-28.",
+        "A throwaway CLI initialization from the canonical ledger resolved 142 reference/reconstruction jobs and kept all 10 CF slots reserved; this created no production run attempts.",
+        "The SSH adapter, server resource admission, and integration with the existing run_suite remain unvalidated.",
         "The new local runner failure-injection tests passed in the 461-test full suite; they do not exercise SSH, host-to-host claims, or controller restart.",
         "The 2026-11-28 release gate remains closed pending this work."
       ]

@@ -2,7 +2,7 @@
 
 ## Decision
 
-**Not released for production execution.** The validated code revision passes local and remote CI, and two Mtech CIFAR-100 GPU smoke paths plus independent artifact verification passed. The ten CF confirmation slots still lack scientific bindings; failure/recovery validation and a durable two-host coordinator remain incomplete. No diagnostic production run was admitted.
+**Not released for production execution.** The validated campaign revision passes local and remote CI, and two Mtech CIFAR-100 GPU smoke paths plus independent artifact verification passed. The ten CF confirmation slots still lack scientific bindings. A durable SQLite/SSH coordinator prototype now has local fake-transport tests, but live two-host recovery, resource-aware admission and integration with the existing dispatch path remain unverified. No diagnostic production run was admitted.
 
 ## Source and inventory
 
@@ -49,4 +49,4 @@
 2. Obtain scientific definitions for the ten CF slots or retain them as specification-blocked.
 3. Complete deterministic synthetic integration across every intended production engine and supported method/aggregation pair. Existing checkpoint-write interruption, simulator resume equivalence, local exclusive-lease, hardware-gate, and incomplete-artifact rejection tests passed. New runner injections confirm duplicate claims fail, zero-exit workers without artifacts remain failed, and retries use a separate attempt directory. SSH interruption, broker restart, stale scheduler reconciliation, resource exhaustion, and cross-host recovery still lack end-to-end injection evidence.
 4. Perform and independently verify a real CIFAR-100 GPU smoke on V100-server when its unrelated GPU assignments release stable capacity.
-5. Implement and verify one persistent two-host coordinator with atomic claims, attempt identities, resource reservations, recovery, and artifact checksums. Both `diagnostic_campaign.run_suite` (the 152-slot ledger) and the joint broker currently schedule only local subprocesses and GPU IDs; finding `NEW-011` records this implementation gap.
+5. Complete and verify the SQLite/SSH coordinator prototype end to end: measured host/GPU capacity admission and growth reservations, remote process/receipt reconciliation after controller restart, SSH interruption during launch and collection, and integration with the authoritative dispatch path. The existing `diagnostic_campaign.run_suite` and joint broker still schedule only local subprocesses and GPU IDs; `NEW-011` tracks this remaining integration gap.
