@@ -90,9 +90,27 @@ The host JSON contains no credentials, only paths and targets, for example:
 }
 ```
 
-For the restricted H100 route, set both `ssh_options` and `scp_options` to
-`["-J", "b550"]`. This keeps SSH and artifact transfers on the required
-gateway route without placing credentials in the host file.
+For key-authenticated targets that need a jump host, set both `ssh_options`
+and `scp_options` to `["-J", "b550"]`. For the password-authenticated H100,
+use the Paramiko proxy adapter and keep only the local inventory path and row
+label in the host config:
+
+```json
+{
+  "ssh_target": "rl-group4@192.168.3.215",
+  "auth_method": "password_inventory_proxy",
+  "credential_inventory_path": "/home/anurag-basistha/machines.md",
+  "inventory_label": "H100 server (gpu2)",
+  "gateway_host": "100.93.38.91",
+  "gateway_user": "anurag",
+  "gateway_key_path": "/home/anurag-basistha/.ssh/id_ed25519",
+  "gateway_port": 22
+}
+```
+
+Install the optional coordinator dependency with `pip install -e '.[remote]'`.
+The password is read in memory from the named local inventory row and is not
+copied to the host config, commands, logs, or remote worker files.
 
 The existing suite command can use that same coordinator and canonical ledger
 instead of its local GPU executor by passing `--hosts`:

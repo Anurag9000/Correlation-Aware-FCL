@@ -13,8 +13,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
+from types import SimpleNamespace
 from pathlib import PurePosixPath
 
 from .diagnostic_coordinator import atomic_json, verify_artifact_manifest
@@ -249,4 +251,158 @@ print(json.dumps({'ram_total_mib': mem['MemTotal'], 'ram_available_mib': mem['Me
         except BaseException:
             # Preserve partial transfers for diagnosis; never treat as a result.
             raise
+        return destination
+
+
+class ParamikoProxyRemoteWorker(SSHRemoteWorker):
+    """Password-authenticated worker routed through a configured SSH gateway.
+
+    Host configuration stores only the local inventory path and row label.
+    The password is parsed in memory per connection, never placed in process
+    arguments, and never written to a campaign artifact.
+    """
+
+    def __init__(self, target, *, credential_inventory_path, inventory_label,
+                 gateway_host, gateway_user, gateway_key_path, gateway_port=22):
+        super().__init__(target)
+        match = re.fullmatch(r"(?P<user>[A-Za-z0-9_.-]+)@(?P<host>[A-Za-z0-9.-]+)(?::(?P<port>[0-9]+))?", target)
+        if not match:
+            raise ValueError("Password-authenticated SSH target must be user@host[:port]")
+        self.remote_user = match.group("user")
+        self.remote_host = match.group("host")
+        self.remote_port = int(match.group("port") or 22)
+        self.credential_inventory_path = Path(credential_inventory_path)
+        self.inventory_label = str(inventory_label)
+        self.gateway_host = str(gateway_host)
+        self.gateway_user = str(gateway_user)
+        self.gateway_key_path = str(gateway_key_path)
+        self.gateway_port = int(gateway_port)
+
+    def _inventory_password(self):
+        for line in self.credential_inventory_path.read_text().splitlines():
+            if not line.startswith(f"| {self.inventory_label} |"):
+                continue
+            cells = [part.strip() for part in line.strip("|").split("|")]
+            if len(cells) < 4:
+                break
+            found = re.search(r"\bpassword\s+([^;|]+)", cells[3], re.IGNORECASE)
+            if found:
+                return found.group(1).strip()
+            break
+        raise RuntimeError("Configured password inventory row is missing or has no password")
+
+    def _connect(self):
+        import paramiko
+
+        gateway = paramiko.SSHClient()
+        gateway.load_system_host_keys()
+        gateway.set_missing_host_key_policy(paramiko.RejectPolicy())
+        try:
+            gateway.connect(self.gateway_host, port=self.gateway_port,
+                            username=self.gateway_user, key_filename=self.gateway_key_path,
+                            allow_agent=True, look_for_keys=False, timeout=20)
+            channel = gateway.get_transport().open_channel(
+                "direct-tcpip", (self.remote_host, self.remote_port), ("127.0.0.1", 0), timeout=20)
+            remote = paramiko.SSHClient()
+            remote.load_system_host_keys()
+            remote.set_missing_host_key_policy(paramiko.RejectPolicy())
+            remote.connect(self.remote_host, port=self.remote_port, username=self.remote_user,
+                           password=self._inventory_password(), sock=channel,
+                           allow_agent=False, look_for_keys=False, timeout=30)
+            return gateway, remote
+        except BaseException:
+            gateway.close()
+            raise
+
+    def _ssh(self, command, *, check=True, capture_output=True):
+        gateway, remote = self._connect()
+        try:
+            _, stdout, stderr = remote.exec_command(command, timeout=60)
+            output = stdout.read().decode(errors="replace")
+            error = stderr.read().decode(errors="replace")
+            code = stdout.channel.recv_exit_status()
+            result = SimpleNamespace(returncode=code,
+                                     stdout=output, stderr=error)
+        finally:
+            remote.close()
+            gateway.close()
+        if check and result.returncode:
+            raise RuntimeError(f"Remote command failed ({result.returncode}): {result.stderr.strip()}")
+        return result
+
+    def launch(self, config, job_spec, local_config_dir):
+        remote_root = self._remote_path(config["attempt_root"])
+        remote_repo = self._remote_path(config["repo_path"])
+        remote_config = f"{remote_root}/worker_config.json"
+        remote_job = f"{remote_root}/job.json"
+        remote_log = f"{remote_root}/worker.log"
+        remote_config_value = dict(config)
+        remote_config_value["job_spec"] = remote_job
+        gateway, remote = self._connect()
+        try:
+            _, stdout, stderr = remote.exec_command("mkdir -p -- " + shlex.quote(remote_root), timeout=60)
+            code = stdout.channel.recv_exit_status()
+            if code:
+                raise RuntimeError(f"Could not create remote attempt directory ({code})")
+            sftp = remote.open_sftp()
+            try:
+                sftp.put(str(job_spec), remote_job)
+                with sftp.file(remote_config + ".tmp", "w") as stream:
+                    stream.write(json.dumps(remote_config_value, sort_keys=True) + "\n")
+                sftp.rename(remote_config + ".tmp", remote_config)
+            finally:
+                sftp.close()
+            command = "cd {repo} && nohup env PYTHONPATH={pythonpath} {python} " \
+                      "-m cafcl.diagnostic_worker --config {config} " \
+                      "> {log} 2>&1 < /dev/null & echo $!".format(
+                          repo=shlex.quote(remote_repo),
+                          pythonpath=shlex.quote(f"{remote_repo}/src"),
+                          python=shlex.quote(config["python_path"]),
+                          config=shlex.quote(remote_config), log=shlex.quote(remote_log))
+            _, stdout, stderr = remote.exec_command(command, timeout=60)
+            code = stdout.channel.recv_exit_status()
+            output = stdout.read().decode(errors="replace").strip().splitlines()
+            if code or not output or not output[-1].isdigit():
+                raise RuntimeError("Remote worker launch returned no PID")
+            return int(output[-1]), remote_root
+        finally:
+            remote.close()
+            gateway.close()
+
+    def collect(self, status, destination, expected_manifest):
+        remote_result = self._remote_path(status["result_dir"])
+        destination = Path(destination)
+        if destination.exists():
+            raise FileExistsError(f"Refusing to overwrite collected result: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = destination.parent / f".{destination.name}.transfer-{time.time_ns()}"
+        staging.mkdir()
+        gateway, remote = self._connect()
+        try:
+            sftp = remote.open_sftp()
+
+            def copy_tree(source, target):
+                target.mkdir(parents=True, exist_ok=True)
+                for item in sftp.listdir_attr(source):
+                    source_item = f"{source}/{item.filename}"
+                    target_item = target / item.filename
+                    mode = item.st_mode
+                    if stat.S_ISLNK(mode):
+                        raise RuntimeError("Refusing symlink in remote result artifact")
+                    if stat.S_ISDIR(mode):
+                        copy_tree(source_item, target_item)
+                    elif stat.S_ISREG(mode):
+                        sftp.get(source_item, str(target_item))
+                    else:
+                        raise RuntimeError("Refusing special file in remote result artifact")
+
+            try:
+                copy_tree(remote_result, staging)
+            finally:
+                sftp.close()
+        finally:
+            remote.close()
+            gateway.close()
+        verify_artifact_manifest(staging, expected_manifest)
+        shutil.move(str(staging), str(destination))
         return destination

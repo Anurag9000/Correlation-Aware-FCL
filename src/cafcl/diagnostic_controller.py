@@ -24,11 +24,25 @@ class CampaignController:
         self.result_root.mkdir(parents=True, exist_ok=True)
         self._workers = {}
         for name, host in self.hosts.items():
-            self._workers[name] = host.get("worker") or SSHRemoteWorker(
-                host["ssh_target"],
-                ssh_options=host.get("ssh_options", ()),
-                scp_options=host.get("scp_options", ()),
-            )
+            if host.get("worker"):
+                self._workers[name] = host["worker"]
+            elif host.get("auth_method") == "password_inventory_proxy":
+                from .diagnostic_remote import ParamikoProxyRemoteWorker
+                self._workers[name] = ParamikoProxyRemoteWorker(
+                    host["ssh_target"],
+                    credential_inventory_path=host["credential_inventory_path"],
+                    inventory_label=host["inventory_label"],
+                    gateway_host=host["gateway_host"],
+                    gateway_user=host["gateway_user"],
+                    gateway_key_path=host["gateway_key_path"],
+                    gateway_port=host.get("gateway_port", 22),
+                )
+            else:
+                self._workers[name] = SSHRemoteWorker(
+                    host["ssh_target"],
+                    ssh_options=host.get("ssh_options", ()),
+                    scp_options=host.get("scp_options", ()),
+                )
 
     def _remote_attempt_root(self, host, attempt_id):
         return str(Path(host["remote_output_root"]) / "attempts" / self.campaign_key / attempt_id)

@@ -106,6 +106,36 @@ def test_host_ssh_and_scp_options_reach_remote_worker(tmp_path, monkeypatch):
                         "scp_options": ["-J", "b550"]}
 
 
+def test_password_inventory_route_uses_paramiko_proxy_worker(tmp_path, monkeypatch):
+    captured = {}
+
+    class CapturingWorker:
+        def __init__(self, target, **kwargs):
+            captured.update(target=target, **kwargs)
+
+    monkeypatch.setattr("cafcl.diagnostic_remote.ParamikoProxyRemoteWorker", CapturingWorker)
+    jobs = [{"job_id": "A", "family": "FL", "binding": "stationary_reference"}]
+    state = CoordinatorState(tmp_path / "state.sqlite3", {"git_commit": "a" * 40}, jobs)
+    CampaignController(state, {"h100": {
+        "ssh_target": "rl-group4@192.168.3.215",
+        "auth_method": "password_inventory_proxy",
+        "credential_inventory_path": "/private/machines.md",
+        "inventory_label": "H100 server (gpu2)",
+        "gateway_host": "100.93.38.91", "gateway_user": "anurag",
+        "gateway_key_path": "/private/id_ed25519", "gateway_port": 22,
+        "repo_path": "/repo", "python_path": "/venv/bin/python",
+        "data_root": "/data", "remote_output_root": "/results",
+    }}, tmp_path / "inputs", tmp_path / "verified")
+
+    assert captured == {
+        "target": "rl-group4@192.168.3.215",
+        "credential_inventory_path": "/private/machines.md",
+        "inventory_label": "H100 server (gpu2)",
+        "gateway_host": "100.93.38.91", "gateway_user": "anurag",
+        "gateway_key_path": "/private/id_ed25519", "gateway_port": 22,
+    }
+
+
 def test_controller_collects_and_verifies_remote_terminal_receipt(tmp_path, monkeypatch):
     controller, remote, state = setup_controller(tmp_path)
     attempt = controller.launch("A", "mtech", {"index": 0, "uuid": "GPU-0"})
