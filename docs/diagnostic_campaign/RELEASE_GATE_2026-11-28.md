@@ -2,7 +2,7 @@
 
 ## Decision
 
-**Not released for production execution.** The ten CF confirmation slots still lack scientific bindings, the original 53-issue audit descriptions remain unavailable, and live two-host SSH recovery has not been verified. The checked-in `configs/diagnostic_campaign/release_decision.json` is `not_released`; production CLI entrypoints now require a commit- and inventory-matched go decision.
+**Not released for production execution.** The ten CF confirmation slots still lack scientific bindings, the original 53-issue audit descriptions remain unavailable, and live two-host SSH recovery has not been verified. The checked-in `configs/diagnostic_campaign/release_decision.json` is a closed template; production CLI entrypoints read the mutable, ignored `<output>/release_decision.json` sidecar and require a commit- and inventory-matched go decision.
 
 ## Progress update — 2026-11-29
 

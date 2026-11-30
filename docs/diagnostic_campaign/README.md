@@ -16,11 +16,12 @@ Canonical [JSON ledger](../../configs/diagnostic_campaign/job_ledger.json) and [
 ## One-command execution
 
 Production `run`, `resume`, `launch`, `dispatch`, and `supervise` commands fail
-closed until `configs/diagnostic_campaign/release_decision.json` records a
-commit-matched `go` decision, passed release checks, and verified Mtech/V100
-smoke/resource evidence. The checked-in decision is `not_released`. Use
-`plan`, `status`, and `preflight` while completing the release gate; dedicated
-smoke workflows remain separate from production jobs.
+closed until an output-root `release_decision.json` records a commit-matched
+`go` decision, passed release checks, and verified server/resource evidence.
+The tracked `configs/diagnostic_campaign/release_decision.json` is a closed
+template only; copy and complete it under the selected output root after checks
+pass. Keeping the live decision outside tracked source lets its commit pin stay
+stable. Use `plan`, `status`, and `preflight` while completing the release gate.
 
 From a clean checkout with the project dependencies installed:
 
@@ -100,6 +101,7 @@ instead of its local GPU executor by passing `--hosts`:
 PYTHONPATH=src python -m cafcl.diagnostic_campaign run --all \
   --allow-reconstruction --hosts configs/diagnostic_campaign/hosts.json \
   --output runs/diagnostic_campaign --coordinator-db runs/diagnostic_campaign/coordinator.sqlite3 \
+  --release-decision runs/diagnostic_campaign/release_decision.json \
   --poll-seconds 1800 --retries 1
 ```
 
@@ -142,6 +144,7 @@ and dispatches at each configured poll interval (30 minutes by default).
 PYTHONPATH=src python -m cafcl.diagnostic_control dispatch \
   --database runs/diagnostic_campaign/coordinator.sqlite3 --allow-reconstruction \
   --hosts configs/diagnostic_campaign/hosts.json \
+  --release-decision runs/diagnostic_campaign/release_decision.json \
   --result-root runs/diagnostic_campaign/verified
 ```
 

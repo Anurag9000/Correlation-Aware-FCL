@@ -57,8 +57,7 @@ def _controller(args, state):
     return CampaignController(state, hosts, Path(args.database).parent / "inputs", args.result_root)
 
 
-def _require_release(state):
-    decision_path = ROOT / "configs" / "diagnostic_campaign" / "release_decision.json"
+def _require_release(state, decision_path):
     verify_release_decision(decision_path,
         source_commit=state.identity["git_commit"],
         ledger_sha256=state.identity["ledger_sha256"],
@@ -75,6 +74,7 @@ def main(argv=None):
     parser.add_argument("--subset-probes", action="store_true")
     parser.add_argument("--hosts", help="Non-secret JSON host/path configuration")
     parser.add_argument("--result-root", help="Local destination for verified result artifacts")
+    parser.add_argument("--release-decision", help="Commit-pinned release record; defaults beside the coordinator database")
     parser.add_argument("--job-id")
     parser.add_argument("--host")
     parser.add_argument("--gpu-index", type=int)
@@ -98,7 +98,9 @@ def main(argv=None):
         print(json.dumps(_summary(state), indent=2, sort_keys=True))
         return 0
     if args.command in ("launch", "dispatch", "supervise"):
-        _require_release(state)
+        decision_path=(Path(args.release_decision).resolve() if args.release_decision
+                       else Path(args.database).resolve().parent/"release_decision.json")
+        _require_release(state, decision_path)
     if not args.hosts or not args.result_root:
         parser.error(f"{args.command} requires --hosts and --result-root")
     controller = _controller(args, state)

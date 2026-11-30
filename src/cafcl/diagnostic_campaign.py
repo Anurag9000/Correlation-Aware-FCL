@@ -371,6 +371,7 @@ def main(argv=None):
     p.add_argument("--min-disk-gib",type=float,default=10.)
     p.add_argument("--hosts",help="Use the durable coordinator with a measured multi-host configuration")
     p.add_argument("--coordinator-db",help="SQLite coordinator database; defaults inside --output")
+    p.add_argument("--release-decision",help="Commit-pinned release record; defaults to <output>/release_decision.json")
     p.add_argument("--poll-seconds",type=int,default=1800)
     args=p.parse_args(argv)
     if args.retries<0 or args.min_disk_gib<0 or args.poll_seconds<60:p.error("Invalid resource limits or poll interval")
@@ -399,7 +400,8 @@ def main(argv=None):
     if dirty:p.error("Use a clean tracked checkout before a production run")
     job_manifest_sha256=hashlib.sha256(
         json.dumps(all_jobs,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-    verify_release_decision(ROOT/"configs"/"diagnostic_campaign"/"release_decision.json",
+    release_decision=Path(args.release_decision).resolve() if args.release_decision else root/"release_decision.json"
+    verify_release_decision(release_decision,
         source_commit=head,ledger_sha256=sha_file(LEDGER),
         job_manifest_sha256=job_manifest_sha256,
         required_bindings={job.get("binding") for job in all_jobs if job.get("binding")})
