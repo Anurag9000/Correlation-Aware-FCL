@@ -59,3 +59,14 @@ def test_worker_failure_leaves_durable_failed_receipt(tmp_path, monkeypatch):
     status = json.loads(status_path.read_text())
     assert status["state"] == "failed"
     assert "source commit mismatch" in status["error"]
+
+
+def test_progress_snapshot_counts_training_records_and_checkpoints(tmp_path):
+    output = tmp_path / "FL" / "A" / "attempt_0001"
+    (output / "per_round_metrics").mkdir(parents=True)
+    (output / "checkpoints").mkdir()
+    (output / "metrics.csv").write_text("round,loss\n1,1.0\n2,0.5\n")
+    (output / "per_round_metrics" / "sync_0001.json").write_text("{}")
+    (output / "checkpoints" / "latest.pt").write_bytes(b"1234")
+    assert diagnostic_worker._progress_snapshot(output) == {
+        "metric_rows": 2, "diagnostic_rows": 1, "checkpoint_bytes": 4}

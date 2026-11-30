@@ -6,6 +6,7 @@ job/GPU claims remain authoritative and every remote ambiguity fails closed.
 from __future__ import annotations
 
 from pathlib import Path
+import socket
 import time
 
 from .diagnostic_coordinator import atomic_json, digest, verify_artifact_manifest
@@ -23,7 +24,11 @@ class CampaignController:
         self.result_root.mkdir(parents=True, exist_ok=True)
         self._workers = {}
         for name, host in self.hosts.items():
-            self._workers[name] = host.get("worker") or SSHRemoteWorker(host["ssh_target"])
+            self._workers[name] = host.get("worker") or SSHRemoteWorker(
+                host["ssh_target"],
+                ssh_options=host.get("ssh_options", ()),
+                scp_options=host.get("scp_options", ()),
+            )
 
     def _remote_attempt_root(self, host, attempt_id):
         return str(Path(host["remote_output_root"]) / "attempts" / self.campaign_key / attempt_id)
@@ -48,6 +53,9 @@ class CampaignController:
                 pids = worker.process_tree_pids(running["worker_pid"])
                 self.state.set_worker_process_ids(running["attempt_id"], pids)
         snapshot = worker.gpu_snapshot(gpu_index)
+        local_names={socket.gethostname().casefold().rstrip("."),socket.getfqdn().casefold().rstrip(".")}
+        if snapshot.get("hostname", "").casefold().rstrip(".") in local_names:
+            raise RuntimeError("Refusing to launch a campaign worker on the coordinating laptop")
         if snapshot.get("gpu_uuid") != gpu_uuid:
             raise RuntimeError(f"Physical GPU changed at {host_name}:{gpu_index}: "
                                f"{snapshot.get('gpu_uuid')} != {gpu_uuid}")
@@ -80,8 +88,10 @@ class CampaignController:
                 "repo_path": host["repo_path"],
                 "python_path": host["python_path"],
                 "data_root": host["data_root"],
+                "download": bool(host.get("download", False)),
                 "attempt_root": remote_root,
                 "git_commit": self.state.identity["git_commit"],
+                "coordinator_hostname": socket.gethostname(),
                 "gpu_index": gpu_index,
                 "gpu_uuid": gpu_uuid,
             }
@@ -133,6 +143,9 @@ class CampaignController:
             if attempt["state"] != "unknown":
                 self.state.transition(attempt_id, "unknown", error="remote receipt identity mismatch")
             return self.state.attempt(attempt_id)
+        if isinstance(status.get("progress"), dict):
+            self.state.set_worker_progress(attempt_id, status["progress"])
+            attempt = self.state.attempt(attempt_id)
         if status["state"] == "failed":
             self.state.transition(attempt_id, "failed", worker_pid=status.get("pid"),
                                   exit_code=status.get("exit_code"), error=status.get("error"))
@@ -185,13 +198,15 @@ class CampaignController:
     def reconcile_all(self):
         return [self.reconcile(item["attempt_id"]) for item in self.state.live_attempts()]
 
-    def dispatch_ready(self):
+    def dispatch_ready(self, *, job_ids=None, max_attempts=None):
         """Fill currently measured host/GPU capacity, retrying failed jobs first.
 
         Every actual placement is still freshly measured and transactionally
         admitted by ``launch``. An ambiguous claimed attempt is never retried
         onto another device in this pass.
         """
+        if max_attempts is not None and int(max_attempts) < 1:
+            raise ValueError("max_attempts must be positive")
         inventory = {}
         inventory_errors = {}
         for host_name, worker in self._workers.items():
@@ -202,6 +217,9 @@ class CampaignController:
 
         ready = self.state.ready_jobs()
         attempts = self.state.attempts()
+        if job_ids is not None:
+            allowed = set(job_ids)
+            ready = [job_id for job_id in ready if job_id in allowed]
         prior_attempts = {job_id: sum(row["job_id"] == job_id for row in attempts)
                           for job_id in ready}
 
@@ -222,6 +240,9 @@ class CampaignController:
         launched, blocked = [], {}
         for job_id in ready:
             job = self.state.jobs[job_id]
+            if max_attempts is not None and prior_attempts[job_id] >= int(max_attempts):
+                blocked[job_id] = f"retry limit reached ({max_attempts} attempts)"
+                continue
             candidates = []
             for host_name, devices in inventory.items():
                 host = self.hosts[host_name]

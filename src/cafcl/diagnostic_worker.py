@@ -7,6 +7,7 @@ that decision belongs to the durable controller ledger.
 from __future__ import annotations
 
 import argparse
+import csv
 from contextlib import contextmanager
 import json
 import os
@@ -66,6 +67,29 @@ def _verify_gpu(index, expected_uuid):
         )
 
 
+def _progress_snapshot(result_dir):
+    result_dir = Path(result_dir)
+    metrics = result_dir / "metrics.csv"
+    try:
+        with metrics.open(newline="") as handle:
+            metric_rows = max(0, sum(1 for _ in csv.reader(handle)) - 1)
+    except OSError:
+        metric_rows = 0
+    diagnostics = result_dir / "per_round_metrics"
+    try:
+        diagnostic_rows = len(list(diagnostics.glob("sync_*.json"))) if diagnostics.is_dir() else 0
+    except OSError:
+        diagnostic_rows = 0
+    checkpoints = result_dir / "checkpoints"
+    try:
+        checkpoint_bytes = (sum(path.stat().st_size for path in checkpoints.iterdir() if path.is_file())
+                            if checkpoints.is_dir() else 0)
+    except OSError:
+        checkpoint_bytes = 0
+    return {"metric_rows": metric_rows, "diagnostic_rows": diagnostic_rows,
+            "checkpoint_bytes": checkpoint_bytes}
+
+
 def run_worker(config, runner=None):
     """Run one campaign job. ``runner`` is injectable for non-GPU tests."""
     config = dict(config)
@@ -93,6 +117,7 @@ def run_worker(config, runner=None):
             "started_at": time.time(),
             "heartbeat_at": time.time(),
         }
+        job = None
         atomic_json(status_path, status)
         pulse = None
         try:
@@ -104,7 +129,17 @@ def run_worker(config, runner=None):
                 raise RuntimeError(f"Worker source commit mismatch: {actual_commit}")
             if not _source_clean(repo):
                 raise RuntimeError("Worker tracked source tree is dirty")
+            coordinator_hostname = config.get("coordinator_hostname")
+            if runner is None and not coordinator_hostname:
+                raise RuntimeError("Production worker config must identify its remote coordinator")
+            local_names = {socket.gethostname().casefold().rstrip("."),
+                           socket.getfqdn().casefold().rstrip(".")}
+            if runner is None and coordinator_hostname.casefold().rstrip(".") in local_names:
+                raise RuntimeError("Refusing to execute a campaign worker on the coordinating laptop")
             _verify_gpu(config["gpu_index"], config["gpu_uuid"])
+            result_dir = attempt_root / job["family"] / job["job_id"] / "attempt_0001"
+            status["progress"] = _progress_snapshot(result_dir)
+            status["progress_at"] = time.time()
             device = f"cuda:{int(config['gpu_index'])}"
             status.update(git_commit=actual_commit, device=device, state="running")
             atomic_json(status_path, status)
@@ -112,6 +147,10 @@ def run_worker(config, runner=None):
             def heartbeat():
                 while not stop_heartbeat.wait(heartbeat_seconds):
                     status["heartbeat_at"] = time.time()
+                    progress = _progress_snapshot(result_dir)
+                    if progress != status.get("progress"):
+                        status["progress"] = progress
+                        status["progress_at"] = time.time()
                     atomic_json(status_path, status)
 
             pulse = threading.Thread(target=heartbeat, name="worker-heartbeat", daemon=True)
@@ -119,9 +158,11 @@ def run_worker(config, runner=None):
             if runner is None:
                 from .diagnostic_campaign import run_one, validate_artifacts
 
-                args = argparse.Namespace(data_root=config["data_root"], command="run")
+                args = argparse.Namespace(data_root=config["data_root"], command="run",
+                                          download=bool(config.get("download", False)))
+                from .diagnostic_campaign import preflight
+                preflight([job], args)
                 run_one(job, args, attempt_root, device, config["git_commit"])
-                result_dir = attempt_root / job["family"] / job["job_id"] / "attempt_0001"
                 validation = validate_artifacts(job, result_dir)
             else:
                 result_dir = Path(runner(job, config, device)).resolve()

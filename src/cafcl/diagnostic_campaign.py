@@ -228,63 +228,128 @@ def device_list(args):
 
 
 def run_suite(jobs,all_jobs,args,root,devices):
-    root.mkdir(parents=True,exist_ok=True)
+    if getattr(args,"hosts",None):
+        return run_coordinated_suite(jobs,all_jobs,args,root)
+    raise RuntimeError("Local campaign execution is disabled; configure remote hosts via --hosts")
+
+
+def run_coordinated_suite(jobs,all_jobs,args,root,*,state=None,controller=None):
+    """Run the canonical suite through the durable cross-host coordinator."""
+    from .diagnostic_coordinator import coordinator_lock
+    root=Path(root);root.mkdir(parents=True,exist_ok=True)
     lock=root/".suite_active"
     try:lock.mkdir()
     except FileExistsError:raise RuntimeError(f"Active suite lock {lock}; verify workers stopped before removal")
-    failures=[]
+    database=Path(args.coordinator_db).resolve() if args.coordinator_db else root/"coordinator.sqlite3"
+    had_database=database.is_file()
     try:
+        if shutil.disk_usage(root).free<args.min_disk_gib*1024**3:
+            raise RuntimeError("Insufficient free local verification disk space")
+        if not had_database and any(root.glob("*/*/attempt_*/status.json")):
+            raise RuntimeError("Existing local attempts need reconciliation first; use a new output root for remote coordination")
         head,dirty=source_identity()
         if dirty:raise RuntimeError("Use a clean tracked checkout")
         identity={"git_commit":head,"ledger_sha256":sha_file(LEDGER)}
         identity_file=root/"campaign_identity.json"
         if identity_file.exists() and json.loads(identity_file.read_text())!=identity:
             raise RuntimeError("Campaign source/ledger differs; choose a new --output root")
-        if not identity_file.exists():
-            for receipt in root.glob("*/*/attempt_*/provenance.json"):
-                if json.loads(receipt.read_text()).get("git_commit")!=head:
-                    raise RuntimeError("Existing attempts use another source revision; choose a new --output root")
-            atomic_json(identity_file,identity)
-        if shutil.disk_usage(root).free<args.min_disk_gib*1024**3:
-            raise RuntimeError("Insufficient free result disk space")
-        preflight(jobs,args)
-        atomic_json(root/"last_launch.json",{"git_commit":head,"devices":devices,"selected":[j["job_id"] for j in jobs],
-            "allow_reconstruction":args.allow_reconstruction,"subset_probes":args.subset_probes})
-        # One worker process per GPU; the executor allocates the next job to
-        # whichever device becomes free. All worker writes are job-local.
-        pending=iter(j for j in jobs if inspect_job(j,root) not in ("blocked","reserved","completed"))
-        def execute(job,device):
-            for attempt in range(args.retries+1):
-                try:
-                    if shutil.disk_usage(root).free<args.min_disk_gib*1024**3:
-                        raise RuntimeError("Result disk below minimum")
-                    run_one(job,args,root,device,head);return None
-                except Exception as exc:
-                    error=repr(exc)
-            return {"job_id":job["job_id"],"device":device,"error":error}
-        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-            active={}
-            def schedule(device):
-                j=next(pending,None)
-                if j is not None:active[pool.submit(execute,j,device)]=device
-            for device in devices:schedule(device)
-            write_status(root,all_jobs,failures)
-            while active:
-                done,_=wait(active,return_when=FIRST_COMPLETED)
-                for future in done:
-                    device=active.pop(future)
-                    result=future.result()
-                    if result:failures.append(result)
-                    write_status(root,all_jobs,failures)
-                    schedule(device)
-        write_status(root,all_jobs,failures)
-        from .diagnostic_analysis import analyze
-        analyze(root,all_jobs)
-        fork_code=0
-        if args.fork_probes:
-            from .diagnostic_forks import run_forks
-            fork_code=run_forks(root,args.data_root,devices[0],args.allow_reconstruction,args.subset_probes)
-        return int(bool(failures) or bool(fork_code))
+        if not identity_file.exists():atomic_json(identity_file,identity)
+        if state is None or controller is None:
+            from .diagnostic_control import _campaign
+            from .diagnostic_controller import CampaignController
+            control_args=argparse.Namespace(database=str(database),
+                allow_reconstruction=args.allow_reconstruction,subset_probes=args.subset_probes)
+            state=_campaign(control_args)
+            hosts=json.loads(Path(args.hosts).read_text())
+            if not isinstance(hosts,dict) or not hosts:raise ValueError("Host configuration must be a nonempty JSON object")
+            controller=CampaignController(state,hosts,database.parent/"inputs",root/"verified")
+
+        selected={job["job_id"] for job in jobs if job.get("binding") in MODULES
+                 and job.get("status")!="reserved"}
+        max_attempts=args.retries+1
+        poll_seconds=args.poll_seconds
+        failure_notes=[]
+
+        def make_status():
+            job_rows={row["job_id"]:row for row in state.job_rows()}
+            attempt_rows=state.attempts()
+            active={row["job_id"] for row in state.live_attempts()}
+            failure_notes.clear()
+            rows=[]
+            for spec in all_jobs:
+                job_id=spec["job_id"]
+                row=job_rows[job_id]
+                tries=sum(item["job_id"]==job_id for item in attempt_rows)
+                value=row["state"]
+                if job_id in selected and value not in ("completed",) and tries>=max_attempts and job_id not in active:
+                    value="failed"
+                    history=[item for item in attempt_rows if item["job_id"]==job_id]
+                    failure_notes.append({"job_id":job_id,"attempt_id":history[-1]["attempt_id"] if history else None,
+                                          "error":history[-1].get("error") if history else "attempt limit reached"})
+                elif spec.get("status")=="reserved":value="reserved"
+                elif spec.get("binding") not in MODULES:value="blocked"
+                rows.append({"job_id":job_id,"family":spec["family"],"state":value,
+                             "binding":spec.get("binding"),"blocker":spec.get("blocker")
+                             if value in ("blocked","failed") else None})
+            counts=dict(Counter(row["state"] for row in rows))
+            atomic_json(root/"suite_status.json",{"counts":counts,"failures":failure_notes,
+                "jobs":rows,"coordinator":str(database),"updated_at":time.time()})
+            tmp=root/"suite_status.csv.tmp"
+            with tmp.open("w",newline="") as handle:
+                writer=csv.DictWriter(handle,fieldnames=["job_id","family","state","binding","blocker"])
+                writer.writeheader();writer.writerows(rows)
+            tmp.replace(root/"suite_status.csv")
+            state.snapshot(root/"coordinator_snapshot.json")
+            return rows,active
+
+        atomic_json(root/"last_launch.json",{"git_commit":head,"mode":"coordinated_multi_host",
+            "selected":sorted(selected),"allow_reconstruction":args.allow_reconstruction,
+            "subset_probes":args.subset_probes,"coordinator_database":str(database)})
+        if not selected:return 0
+        controller_lock=database.with_suffix(".controller.lock")
+        while True:
+            with coordinator_lock(controller_lock):
+                controller.reconcile_all()
+                dispatch=controller.dispatch_ready(job_ids=selected,max_attempts=max_attempts)
+                rows,active=make_status()
+            counts={row["job_id"]:row["state"] for row in rows}
+            attempt_counts=Counter(item["job_id"] for item in state.attempts())
+            done=all(counts[job_id]=="completed" or
+                     (attempt_counts[job_id]>=max_attempts and job_id not in active)
+                     for job_id in selected)
+            if done:return int(any(counts[job_id]!="completed" for job_id in selected))
+            if dispatch["launched"]:
+                # Admission is followed by a five-minute progress check before
+                # the scheduler can admit another batch.
+                with coordinator_lock(controller_lock):controller.reconcile_all()
+                baseline={item["attempt_id"]:item.get("worker_progress") or {}
+                          for item in state.live_attempts() if item["job_id"] in selected}
+                time.sleep(300)
+                with coordinator_lock(controller_lock):
+                    controller.reconcile_all()
+                    current={item["attempt_id"]:item.get("worker_progress") or {}
+                             for item in state.live_attempts() if item["job_id"] in selected}
+                progressed=any(
+                    int(current.get(attempt_id,{}).get("metric_rows",0))>int(progress.get("metric_rows",0))
+                    or int(current.get(attempt_id,{}).get("diagnostic_rows",0))>int(progress.get("diagnostic_rows",0))
+                    for attempt_id,progress in baseline.items())
+                if baseline and not progressed and current:
+                    failure_notes.append({"class":"no_observed_training_progress_after_admission",
+                                          "attempt_ids":sorted(current),"seconds":300})
+                    make_status()
+                    return 1
+                continue
+            incomplete=[job_id for job_id in selected if counts[job_id]!="completed"
+                        and not (attempt_counts[job_id]>=max_attempts and job_id not in active)]
+            if incomplete and not active and all(
+                    dispatch["blocked"].get(job_id)=="no reachable GPU with a measured profile for this binding"
+                    for job_id in incomplete) and not dispatch["inventory_errors"]:
+                failure_notes.append({"class":"no_measured_host_gpu_profile","job_ids":sorted(incomplete)})
+                make_status()
+                return 2
+            # With no newly admitted work, preserve live attempts and use the
+            # requested steady-state observation interval.
+            time.sleep(poll_seconds)
     finally:lock.rmdir()
 
 
@@ -304,8 +369,15 @@ def main(argv=None):
     p.add_argument("--download",action="store_true")
     p.add_argument("--retries",type=int,default=0)
     p.add_argument("--min-disk-gib",type=float,default=10.)
+    p.add_argument("--hosts",help="Use the durable coordinator with a measured multi-host configuration")
+    p.add_argument("--coordinator-db",help="SQLite coordinator database; defaults inside --output")
+    p.add_argument("--poll-seconds",type=int,default=1800)
     args=p.parse_args(argv)
-    if args.retries<0 or args.min_disk_gib<0:p.error("Invalid resource limits")
+    if args.retries<0 or args.min_disk_gib<0 or args.poll_seconds<60:p.error("Invalid resource limits or poll interval")
+    if args.hosts and args.command not in ("run","resume"):
+        p.error("--hosts is supported only for run/resume; plan and preflight remain read-only")
+    if args.command in ("run","resume") and not args.hosts:
+        p.error("Local campaign execution is disabled; production work must use configured remote hosts")
     if args.all and (args.family or args.wave is not None or args.job_id):p.error("--all cannot be combined with filters")
     root=Path(args.output).resolve()
     all_jobs=effective_jobs(args.allow_reconstruction,args.subset_probes)
@@ -322,6 +394,17 @@ def main(argv=None):
     if not jobs:return 0
     if args.command=="preflight":
         preflight(jobs,args);return 0
+    from .release_gate import verify_release_decision
+    head,dirty=source_identity()
+    if dirty:p.error("Use a clean tracked checkout before a production run")
+    job_manifest_sha256=hashlib.sha256(
+        json.dumps(all_jobs,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    verify_release_decision(ROOT/"configs"/"diagnostic_campaign"/"release_decision.json",
+        source_commit=head,ledger_sha256=sha_file(LEDGER),
+        job_manifest_sha256=job_manifest_sha256,
+        required_bindings={job.get("binding") for job in all_jobs if job.get("binding")})
+    if args.hosts:
+        return run_suite(jobs,all_jobs,args,root,[])
     devices=device_list(args)
     return run_suite(jobs,all_jobs,args,root,devices)
 

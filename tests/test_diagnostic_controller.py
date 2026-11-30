@@ -82,6 +82,30 @@ def setup_controller(tmp_path):
     return controller, remote, state
 
 
+def test_host_ssh_and_scp_options_reach_remote_worker(tmp_path, monkeypatch):
+    captured = {}
+
+    class CapturingWorker:
+        def __init__(self, target, *, ssh_options=(), scp_options=()):
+            captured.update(target=target, ssh_options=list(ssh_options),
+                            scp_options=list(scp_options))
+
+    monkeypatch.setattr("cafcl.diagnostic_controller.SSHRemoteWorker", CapturingWorker)
+    jobs = [{"job_id": "A", "family": "FL", "binding": "stationary_reference"}]
+    state = CoordinatorState(tmp_path / "state.sqlite3", {"git_commit": "a" * 40}, jobs)
+    CampaignController(state, {"h100": {
+        "ssh_target": "rl-group4@192.168.3.215",
+        "ssh_options": ["-J", "b550"],
+        "scp_options": ["-J", "b550"],
+        "repo_path": "/repo", "python_path": "/venv/bin/python",
+        "data_root": "/data", "remote_output_root": "/results",
+    }}, tmp_path / "inputs", tmp_path / "verified")
+
+    assert captured == {"target": "rl-group4@192.168.3.215",
+                        "ssh_options": ["-J", "b550"],
+                        "scp_options": ["-J", "b550"]}
+
+
 def test_controller_collects_and_verifies_remote_terminal_receipt(tmp_path, monkeypatch):
     controller, remote, state = setup_controller(tmp_path)
     attempt = controller.launch("A", "mtech", {"index": 0, "uuid": "GPU-0"})
@@ -115,6 +139,11 @@ def test_dispatch_fills_only_measured_gpu_capacity(tmp_path):
     assert [item["job_id"] for item in result["launched"]] == ["A"]
     assert "projected peak exceeds GPU capacity" in result["blocked"]["B"]
     assert [item["job_id"] for item in state.live_attempts()] == ["A"]
+    state.transition(state.live_attempts()[0]["attempt_id"], "failed", error="smoke failure")
+    retried = controller.dispatch_ready(job_ids={"A"}, max_attempts=1)
+    assert retried["launched"] == []
+    assert retried["blocked"] == {"A": "retry limit reached (1 attempts)"}
+    assert state.job_rows()[0]["state"] == "ready"
 
 
 def test_unreachable_worker_keeps_job_and_physical_gpu_claimed(tmp_path):

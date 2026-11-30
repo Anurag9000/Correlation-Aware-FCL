@@ -15,6 +15,13 @@ Canonical [JSON ledger](../../configs/diagnostic_campaign/job_ledger.json) and [
 
 ## One-command execution
 
+Production `run`, `resume`, `launch`, `dispatch`, and `supervise` commands fail
+closed until `configs/diagnostic_campaign/release_decision.json` records a
+commit-matched `go` decision, passed release checks, and verified Mtech/V100
+smoke/resource evidence. The checked-in decision is `not_released`. Use
+`plan`, `status`, and `preflight` while completing the release gate; dedicated
+smoke workflows remain separate from production jobs.
+
 From a clean checkout with the project dependencies installed:
 
 ```bash
@@ -52,6 +59,8 @@ The host JSON contains no credentials, only paths and targets, for example:
 {
   "mtech": {
     "ssh_target": "mtech-cafcl",
+    "ssh_options": [],
+    "scp_options": [],
     "repo_path": "/home/user/Projects/Correlation-Aware-FCL",
     "python_path": "/home/user/.venvs/cafcl/bin/python",
     "data_root": "/datasets/cifar",
@@ -79,6 +88,27 @@ The host JSON contains no credentials, only paths and targets, for example:
   }
 }
 ```
+
+For the restricted H100 route, set both `ssh_options` and `scp_options` to
+`["-J", "b550"]`. This keeps SSH and artifact transfers on the required
+gateway route without placing credentials in the host file.
+
+The existing suite command can use that same coordinator and canonical ledger
+instead of its local GPU executor by passing `--hosts`:
+
+```bash
+PYTHONPATH=src python -m cafcl.diagnostic_campaign run --all \
+  --allow-reconstruction --hosts configs/diagnostic_campaign/hosts.json \
+  --output runs/diagnostic_campaign --coordinator-db runs/diagnostic_campaign/coordinator.sqlite3 \
+  --poll-seconds 1800 --retries 1
+```
+
+In this mode the worker preflights its selected job, writes progress counters
+from completed metrics/diagnostics, and returns a verified terminal receipt.
+The coordinator limits retries, keeps unknown workers reserved, and pauses
+further admission if the five-minute post-admission check sees no training
+progress. A fresh output root is required when migrating existing local
+attempts into coordinator scheduling.
 
 The example profile is deliberately unusable until replaced with a measured
 smoke receipt, positive expected peaks, and measured RAM/disk values. At

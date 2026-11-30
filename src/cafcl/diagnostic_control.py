@@ -18,6 +18,7 @@ from .diagnostic_campaign import LEDGER, effective_jobs
 from .diagnostic_controller import CampaignController
 from .diagnostic_coordinator import CoordinatorState, coordinator_lock, sha_file
 from .diagnostic_campaign import ROOT
+from .release_gate import verify_release_decision
 
 
 def _campaign(args):
@@ -56,6 +57,16 @@ def _controller(args, state):
     return CampaignController(state, hosts, Path(args.database).parent / "inputs", args.result_root)
 
 
+def _require_release(state):
+    decision_path = ROOT / "configs" / "diagnostic_campaign" / "release_decision.json"
+    verify_release_decision(decision_path,
+        source_commit=state.identity["git_commit"],
+        ledger_sha256=state.identity["ledger_sha256"],
+        job_manifest_sha256=state.identity["job_manifest_sha256"],
+        required_bindings={job.get("binding") for job in state.jobs.values()
+                           if job.get("binding")})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("init", "status", "launch", "dispatch", "reconcile", "supervise"))
@@ -69,9 +80,11 @@ def main(argv=None):
     parser.add_argument("--gpu-index", type=int)
     parser.add_argument("--gpu-uuid")
     parser.add_argument("--poll-seconds", type=int, default=1800)
+    parser.add_argument("--max-attempts", type=int, default=2,
+                        help="Maximum total attempts per job during automatic dispatch")
     args = parser.parse_args(argv)
-    if args.poll_seconds < 60:
-        parser.error("--poll-seconds must be at least 60")
+    if args.poll_seconds < 60 or args.max_attempts < 1:
+        parser.error("--poll-seconds must be at least 60 and --max-attempts positive")
     lock_path = Path(args.database).with_suffix(".controller.lock")
     if args.command == "init":
         with coordinator_lock(lock_path):
@@ -84,6 +97,8 @@ def main(argv=None):
     if args.command == "status":
         print(json.dumps(_summary(state), indent=2, sort_keys=True))
         return 0
+    if args.command in ("launch", "dispatch", "supervise"):
+        _require_release(state)
     if not args.hosts or not args.result_root:
         parser.error(f"{args.command} requires --hosts and --result-root")
     controller = _controller(args, state)
@@ -99,7 +114,7 @@ def main(argv=None):
         return 0
     if args.command == "dispatch":
         with coordinator_lock(lock_path):
-            result = controller.dispatch_ready()
+            result = controller.dispatch_ready(max_attempts=args.max_attempts)
             print(json.dumps({"dispatch": result, "summary": _summary(state)}, indent=2,
                              sort_keys=True))
         return 0
@@ -112,7 +127,7 @@ def main(argv=None):
     with coordinator_lock(lock_path):
         while True:
             controller.reconcile_all()
-            dispatch = controller.dispatch_ready()
+            dispatch = controller.dispatch_ready(max_attempts=args.max_attempts)
             print(json.dumps({"polled_at": time.time(), "dispatch": dispatch,
                               "summary": _summary(state)}, sort_keys=True), flush=True)
             time.sleep(args.poll_seconds)

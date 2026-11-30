@@ -126,6 +126,7 @@ class CoordinatorState:
                     remote_dir TEXT NOT NULL,
                     worker_pid INTEGER,
                     worker_process_ids_json TEXT NOT NULL DEFAULT '[]',
+                    worker_progress_json TEXT NOT NULL DEFAULT '{}',
                     state TEXT NOT NULL,
                     started_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -159,6 +160,8 @@ class CoordinatorState:
                 db.execute("ALTER TABLE attempts ADD COLUMN resource_profile_json TEXT NOT NULL DEFAULT '{}'")
             if "worker_process_ids_json" not in columns:
                 db.execute("ALTER TABLE attempts ADD COLUMN worker_process_ids_json TEXT NOT NULL DEFAULT '[]'")
+            if "worker_progress_json" not in columns:
+                db.execute("ALTER TABLE attempts ADD COLUMN worker_progress_json TEXT NOT NULL DEFAULT '{}'")
             identity_json = canonical_json(self.identity)
             prior = db.execute("SELECT identity_json FROM campaign WHERE singleton=1").fetchone()
             if prior and prior["identity_json"] != identity_json:
@@ -283,6 +286,28 @@ class CoordinatorState:
                         {"worker_process_ids": process_ids}, now)
             db.execute("COMMIT")
 
+    def set_worker_progress(self, attempt_id, progress):
+        encoded = canonical_json(progress)
+        now = time.time()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT job_id,state,worker_progress_json FROM attempts WHERE attempt_id=?",
+                             (attempt_id,)).fetchone()
+            if row is None:
+                raise KeyError(attempt_id)
+            if row["state"] not in GPU_RESERVED_STATES:
+                db.execute("COMMIT")
+                return False
+            if row["worker_progress_json"] == encoded:
+                db.execute("COMMIT")
+                return False
+            db.execute("UPDATE attempts SET worker_progress_json=?,updated_at=? WHERE attempt_id=?",
+                       (encoded, now, attempt_id))
+            self._event(db, row["job_id"], attempt_id, row["state"], row["state"],
+                        {"worker_progress": progress}, now)
+            db.execute("COMMIT")
+        return True
+
     def transition(self, attempt_id, state, *, worker_pid=None, remote_dir=None, heartbeat_at=None,
                    exit_code=None, artifact_manifest=None, local_result_dir=None, error=None):
         if state not in (*LIVE_STATES, *TERMINAL_STATES):
@@ -375,7 +400,8 @@ class CoordinatorState:
     @staticmethod
     def _attempt_dict(row):
         value = dict(row)
-        for key in ("artifact_manifest_json", "resource_profile_json", "worker_process_ids_json"):
+        for key in ("artifact_manifest_json", "resource_profile_json", "worker_process_ids_json",
+                    "worker_progress_json"):
             raw = value.pop(key)
             output_key = key.removesuffix("_json")
             value[output_key] = json.loads(raw) if raw else None

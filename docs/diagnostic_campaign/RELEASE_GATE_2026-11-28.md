@@ -2,7 +2,14 @@
 
 ## Decision
 
-**Not released for production execution.** The validated campaign revision passes local and remote CI, and two Mtech CIFAR-100 GPU smoke paths plus independent artifact verification passed. The ten CF confirmation slots still lack scientific bindings. A durable SQLite/SSH coordinator prototype now has local fake-transport tests, but live two-host recovery, resource-aware admission and integration with the existing dispatch path remain unverified. No diagnostic production run was admitted.
+**Not released for production execution.** The ten CF confirmation slots still lack scientific bindings, the original 53-issue audit descriptions remain unavailable, and live two-host SSH recovery has not been verified. The checked-in `configs/diagnostic_campaign/release_decision.json` is `not_released`; production CLI entrypoints now require a commit- and inventory-matched go decision.
+
+## Progress update — 2026-11-29
+
+- Commit `9bbb1cc4f28b6406422b95850084944064643e03` added transactional GPU, host RAM, and output-disk peak reservations, host/GPU process accounting, and an explicit retry-first coordinator dispatcher. It was pushed to `main`; its local full suite passed 488 tests and 335 subtests with eight warnings, and GitHub `test` and `joint` checks passed. These checks cover local/fake-transport behavior, not actual server-side admission.
+- The current candidate adds a `run_suite` route through the same SQLite coordinator via `--hosts`, per-worker job preflight, metric/diagnostic progress receipts, bounded retries, and a five-minute progress gate. Targeted regression tests pass (34); the required joint suite passes (70 tests, 335 subtests); the full suite passes (495 tests, 335 subtests, eight warnings). Actual Mtech/V100 execution, startup/collection SSH interruption, and controller restart on remote workers remain open.
+- The original audit source was not found in the checkout, Git history, the supplied attachment directory, or local Codex session search. The preserved source commit `c247e395` does not contain a named audit artifact. The issue register continues to mark the original descriptions missing; no replacement descriptions were invented.
+- No host configuration with measured binding profiles is present in `configs/diagnostic_campaign`, and no diagnostic production attempt was admitted.
 
 ## Source and inventory
 

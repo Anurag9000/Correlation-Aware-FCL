@@ -93,6 +93,16 @@ def test_restart_reconciles_live_attempt_and_unknown_blocks_reassignment(tmp_pat
     assert restarted.attempt(attempt["attempt_id"])["state"] == "unknown"
 
 
+def test_worker_progress_is_durable_and_duplicate_progress_is_not_relogged(tmp_path):
+    coordinator = state(tmp_path)
+    attempt = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A")
+    coordinator.transition(attempt["attempt_id"], "running", worker_pid=713)
+    progress = {"metric_rows": 2, "diagnostic_rows": 0, "checkpoint_bytes": 4096}
+    assert coordinator.set_worker_progress(attempt["attempt_id"], progress) is True
+    assert coordinator.set_worker_progress(attempt["attempt_id"], progress) is False
+    assert coordinator.attempt(attempt["attempt_id"])["worker_progress"] == progress
+
+
 def test_failed_attempt_retries_with_new_id_and_preserves_history(tmp_path):
     coordinator = state(tmp_path)
     first = claim(coordinator, "A", "mtech", "GPU-0", 0, "/remote/A/attempt_0001")
