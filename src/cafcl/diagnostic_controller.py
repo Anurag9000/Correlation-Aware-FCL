@@ -11,12 +11,14 @@ import time
 
 from .diagnostic_coordinator import atomic_json, digest, verify_artifact_manifest
 from .diagnostic_remote import SSHRemoteWorker
+from .release_gate import configured_gpu_devices
 
 
 class CampaignController:
     def __init__(self, state, hosts, input_root, result_root):
         self.state = state
         self.hosts = dict(hosts)
+        self.gpu_allowlist = configured_gpu_devices(self.hosts)
         self.input_root = Path(input_root)
         self.result_root = Path(result_root)
         self.campaign_key = digest(self.state.identity)[:16]
@@ -55,6 +57,9 @@ class CampaignController:
         """Claim before SSH; any ambiguous launch is retained as unknown."""
         host = self.hosts[host_name]
         gpu_index, gpu_uuid = int(gpu["index"]), str(gpu["uuid"])
+        if not any(item["index"] == gpu_index and item["uuid"] == gpu_uuid
+                   for item in self.gpu_allowlist[host_name]):
+            raise RuntimeError(f"GPU {gpu_index}/{gpu_uuid} is not authorized on {host_name}")
         job = self.state.jobs[job_id]
         peak_profile = host.get("resource_profiles", {}).get(job.get("binding"))
         if peak_profile is None:
@@ -263,8 +268,12 @@ class CampaignController:
                 profile = host.get("resource_profiles", {}).get(job.get("binding"))
                 if profile is None:
                     continue
+                allowed = {(item["index"], item["uuid"], item["model"])
+                           for item in self.gpu_allowlist[host_name]}
                 for device in devices:
-                    if device.get("name") == profile.get("hardware_model"):
+                    identity = (device.get("index"), device.get("gpu_uuid"), device.get("name"))
+                    if (identity in allowed
+                            and device.get("name") == profile.get("hardware_model")):
                         candidates.append((host_name, device))
             candidates.sort(key=lambda item: (-item[1].get("total_mib", 0),
                                                item[0], item[1].get("index", -1)))

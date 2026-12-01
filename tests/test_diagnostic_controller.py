@@ -15,7 +15,7 @@ class FakeWorker:
         self.pids = []
 
     def gpu_snapshot(self, index):
-        return {"index": index, "gpu_uuid": "GPU-0", "name": "Test GPU",
+        return {"index": index, "gpu_uuid": f"GPU-{index}", "name": "Test GPU",
                 "total_mib": 10000, "used_mib": 1000, "free_mib": 9000,
                 "process_memory_mib": {}, "captured_at": time.time(),
                 "hostname": "test-host"}
@@ -76,6 +76,7 @@ def setup_controller(tmp_path):
         state,
         {"mtech": {"repo_path": "/repo", "python_path": "/venv/bin/python",
                    "data_root": "/data", "remote_output_root": "/results", "worker": remote,
+                   "gpu_devices": [{"index": 0, "uuid": "GPU-0", "model": "Test GPU"}],
                    "resource_profiles": {"stationary_reference": profile}}},
         tmp_path / "inputs", tmp_path / "verified",
     )
@@ -97,6 +98,7 @@ def test_host_ssh_and_scp_options_reach_remote_worker(tmp_path, monkeypatch):
         "ssh_target": "rl-group4@192.168.3.215",
         "ssh_options": ["-J", "b550"],
         "scp_options": ["-J", "b550"],
+        "gpu_devices": [{"index": 0, "uuid": "GPU-H100-0", "model": "NVIDIA H100 NVL"}],
         "repo_path": "/repo", "python_path": "/venv/bin/python",
         "data_root": "/data", "remote_output_root": "/results",
     }}, tmp_path / "inputs", tmp_path / "verified")
@@ -123,6 +125,7 @@ def test_password_inventory_route_uses_paramiko_proxy_worker(tmp_path, monkeypat
         "inventory_label": "H100 server (gpu2)",
         "gateway_host": "100.93.38.91", "gateway_user": "anurag",
         "gateway_key_path": "/private/id_ed25519", "gateway_port": 22,
+        "gpu_devices": [{"index": 0, "uuid": "GPU-H100-0", "model": "NVIDIA H100 NVL"}],
         "repo_path": "/repo", "python_path": "/venv/bin/python",
         "data_root": "/data", "remote_output_root": "/results",
     }}, tmp_path / "inputs", tmp_path / "verified")
@@ -174,6 +177,25 @@ def test_dispatch_fills_only_measured_gpu_capacity(tmp_path):
     assert retried["launched"] == []
     assert retried["blocked"] == {"A": "retry limit reached (1 attempts)"}
     assert state.job_rows()[0]["state"] == "ready"
+
+
+def test_dispatch_ignores_gpus_outside_explicit_allowlist(tmp_path):
+    controller, remote, state = setup_controller(tmp_path)
+    larger_unlisted = remote.gpu_snapshot(1)
+    larger_unlisted.update(total_mib=20000, free_mib=19000)
+    remote.gpu_inventory = lambda: [remote.gpu_snapshot(0), larger_unlisted]
+    result = controller.dispatch_ready()
+    assert len(result["launched"]) == 1
+    assert result["launched"][0]["gpu_index"] == 0
+    assert state.live_attempts()[0]["gpu_uuid"] == "GPU-0"
+
+
+def test_launch_rejects_unlisted_gpu_before_claiming_job(tmp_path):
+    controller, remote, state = setup_controller(tmp_path)
+    with pytest.raises(RuntimeError, match="not authorized"):
+        controller.launch("A", "mtech", {"index": 1, "uuid": "GPU-1"})
+    assert state.live_attempts() == []
+    assert remote.status == {}
 
 
 def test_unreachable_worker_keeps_job_and_physical_gpu_claimed(tmp_path):
@@ -233,7 +255,8 @@ def test_restart_reconciles_live_process_without_status_and_releases_only_after_
     restarted_controller = CampaignController(
         restarted_state,
         {"mtech": {"repo_path": "/repo", "python_path": "/venv/bin/python",
-                   "data_root": "/data", "remote_output_root": "/results", "worker": remote}},
+                   "data_root": "/data", "remote_output_root": "/results", "worker": remote,
+                   "gpu_devices": [{"index": 0, "uuid": "GPU-0", "model": "Test GPU"}]}},
         tmp_path / "inputs", tmp_path / "verified",
     )
     result = restarted_controller.reconcile(attempt["attempt_id"])

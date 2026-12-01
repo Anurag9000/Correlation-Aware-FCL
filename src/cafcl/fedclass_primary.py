@@ -17,9 +17,6 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-# Hard pin before importing any module that imports torch.
-os.environ["CUDA_VISIBLE_DEVICES"]="0"
-
 from .primary_probe import make_jobs, audited_plan, build_report
 from .simulator import atomic_json, run_experiment
 from .upstream_fidelity import fidelity_report, require_verified

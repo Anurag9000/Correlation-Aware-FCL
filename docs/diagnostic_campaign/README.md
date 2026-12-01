@@ -62,6 +62,9 @@ The host JSON contains no credentials, only paths and targets, for example:
     "ssh_target": "mtech-cafcl",
     "ssh_options": [],
     "scp_options": [],
+    "gpu_devices": [
+      {"index": 0, "uuid": "replace-with-live-GPU-UUID", "model": "replace-with-live-GPU-model"}
+    ],
     "repo_path": "/home/user/Projects/Correlation-Aware-FCL",
     "python_path": "/home/user/.venvs/cafcl/bin/python",
     "data_root": "/datasets/cifar",
@@ -104,9 +107,20 @@ label in the host config:
   "gateway_host": "100.93.38.91",
   "gateway_user": "anurag",
   "gateway_key_path": "/home/anurag-basistha/.ssh/id_ed25519",
-  "gateway_port": 22
+  "gateway_port": 22,
+  "gpu_devices": [
+    {"index": 0, "uuid": "replace-with-live-H100-GPU-UUID-0", "model": "NVIDIA H100 NVL"},
+    {"index": 1, "uuid": "replace-with-live-H100-GPU-UUID-1", "model": "NVIDIA H100 NVL"}
+  ]
 }
 ```
+
+`gpu_devices` is a required allowlist of physical index, UUID, and model.
+The dispatcher ignores every device outside this list, even when it has free
+VRAM. `release_decision.json` must contain a matching smoke run and verified
+artifact hash for every listed device and measured resource profiles for every
+binding on every configured host. Host-level profiles apply only when all
+listed GPUs on that host have the same model.
 
 Install the optional coordinator dependency with `pip install -e '.[remote]'`.
 The password is read in memory from the named local inventory row and is not

@@ -18,7 +18,7 @@ from .diagnostic_campaign import LEDGER, effective_jobs
 from .diagnostic_controller import CampaignController
 from .diagnostic_coordinator import CoordinatorState, coordinator_lock, sha_file
 from .diagnostic_campaign import ROOT
-from .release_gate import verify_release_decision
+from .release_gate import configured_gpu_devices, verify_release_decision
 
 
 def _campaign(args):
@@ -57,13 +57,14 @@ def _controller(args, state):
     return CampaignController(state, hosts, Path(args.database).parent / "inputs", args.result_root)
 
 
-def _require_release(state, decision_path):
+def _require_release(state, decision_path, hosts):
     verify_release_decision(decision_path,
         source_commit=state.identity["git_commit"],
         ledger_sha256=state.identity["ledger_sha256"],
         job_manifest_sha256=state.identity["job_manifest_sha256"],
         required_bindings={job.get("binding") for job in state.jobs.values()
-                           if job.get("binding")})
+                           if job.get("binding")},
+        required_gpu_devices=configured_gpu_devices(hosts))
 
 
 def main(argv=None):
@@ -98,9 +99,12 @@ def main(argv=None):
         print(json.dumps(_summary(state), indent=2, sort_keys=True))
         return 0
     if args.command in ("launch", "dispatch", "supervise"):
+        if not args.hosts:
+            parser.error(f"{args.command} requires --hosts")
+        hosts = json.loads(Path(args.hosts).read_text())
         decision_path=(Path(args.release_decision).resolve() if args.release_decision
                        else Path(args.database).resolve().parent/"release_decision.json")
-        _require_release(state, decision_path)
+        _require_release(state, decision_path, hosts)
     if not args.hosts or not args.result_root:
         parser.error(f"{args.command} requires --hosts and --result-root")
     controller = _controller(args, state)

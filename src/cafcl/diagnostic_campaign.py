@@ -395,16 +395,18 @@ def main(argv=None):
     if not jobs:return 0
     if args.command=="preflight":
         preflight(jobs,args);return 0
-    from .release_gate import verify_release_decision
+    from .release_gate import configured_gpu_devices, verify_release_decision
     head,dirty=source_identity()
     if dirty:p.error("Use a clean tracked checkout before a production run")
     job_manifest_sha256=hashlib.sha256(
         json.dumps(all_jobs,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     release_decision=Path(args.release_decision).resolve() if args.release_decision else root/"release_decision.json"
+    host_config=json.loads(Path(args.hosts).read_text())
     verify_release_decision(release_decision,
         source_commit=head,ledger_sha256=sha_file(LEDGER),
         job_manifest_sha256=job_manifest_sha256,
-        required_bindings={job.get("binding") for job in all_jobs if job.get("binding")})
+        required_bindings={job.get("binding") for job in all_jobs if job.get("binding")},
+        required_gpu_devices=configured_gpu_devices(host_config))
     if args.hosts:
         return run_suite(jobs,all_jobs,args,root,[])
     devices=device_list(args)

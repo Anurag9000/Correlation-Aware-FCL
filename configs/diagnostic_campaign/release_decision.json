@@ -8,15 +8,14 @@
   "unresolved_executable_job_ids": [],
   "required_checks": [
     "original_audit_mapping",
-    "full_local_test_suite",
+    "full_repository_test_suite",
     "github_test_workflow",
     "github_joint_workflow",
     "synthetic_path_integration",
-    "mtech_gpu_smoke_and_artifact_verification",
-    "v100_gpu_smoke_and_artifact_verification",
+    "all_authorized_device_smokes_and_artifact_verification",
     "cross_host_ssh_failure_injection",
     "measured_resource_admission_e2e",
     "executable_inventory_reconciled"
   ],
-  "note": "Closed template. Copy to the selected ignored output root as release_decision.json and replace this record with commit-pinned evidence before production run, resume, launch, dispatch, or supervise commands are allowed."
+  "note": "Closed template. Copy to the selected ignored output root as release_decision.json and replace this record with commit-pinned evidence before production run, resume, launch, dispatch, or supervise commands are allowed. server_evidence must cover every host and GPU UUID in the selected hosts.json gpu_devices allowlist."
 }
