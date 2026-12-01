@@ -68,17 +68,6 @@ def gpu_snapshot() -> tuple[int, list[int]]:
     return values[0], pids
 
 
-def wait_for_minimum_free_vram(minimum_gib: float, poll_seconds: int) -> None:
-    minimum_mib = int(minimum_gib * 1024)
-    while True:
-        free_mib, _ = gpu_snapshot()
-        if free_mib >= minimum_mib:
-            return
-        print(f"Waiting for VRAM headroom: {free_mib/1024:.1f} GiB free; "
-              f"minimum is {minimum_gib:.1f} GiB", flush=True)
-        time.sleep(max(5, poll_seconds))
-
-
 def record_gpu_context(output: Path, cfg: RunConfig, event: str,
                        free_mib: int, pids: list[int], current_pid: int,
                        result_status: str | None = None) -> None:
@@ -161,8 +150,7 @@ def main() -> int:
     parser.add_argument("--gpu-poll-seconds", type=int, default=30)
     parser.add_argument("--minimum-memory-gib", type=float, default=8.0)
     parser.add_argument("--allow-concurrent-gpu", action="store_true",
-                        help="Run alongside other CUDA processes when VRAM headroom permits")
-    parser.add_argument("--minimum-free-vram-gib", type=float, default=4.0)
+                        help="Run alongside other CUDA processes without waiting for them")
     parser.add_argument("--plan-only", action="store_true")
     args = parser.parse_args()
     payload, jobs = load_plan(Path(args.plan))
@@ -182,11 +170,8 @@ def main() -> int:
     failures = []
     for index, cfg in enumerate(jobs, 1):
         wait_for_host_memory(args.minimum_memory_gib, args.gpu_poll_seconds)
-        if args.allow_concurrent_gpu:
-            wait_for_minimum_free_vram(args.minimum_free_vram_gib, args.gpu_poll_seconds)
-        else:
+        if not args.allow_concurrent_gpu:
             wait_for_exclusive_gpu(os.getpid(), args.gpu_poll_seconds)
-            wait_for_minimum_free_vram(args.minimum_free_vram_gib, args.gpu_poll_seconds)
         if device is None:
             device = torch.device("cuda")
             device_name = torch.cuda.get_device_name(device)

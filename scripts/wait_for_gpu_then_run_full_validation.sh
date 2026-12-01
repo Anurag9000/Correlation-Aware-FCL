@@ -6,17 +6,10 @@ LOG="$ROOT/logs/cifar10_full_validation_v2_launcher.log"
 mkdir -p "$ROOT/logs" "$ROOT/results/cifar10_full_validation_v2"
 exec > >(tee -a "$LOG") 2>&1
 
-printf '[WAIT] Waiting for VRAM and RAM headroom; concurrent CUDA work is authorized.\n'
+printf '[WAIT] Waiting for RAM headroom; concurrent CUDA work is authorized.\n'
 stable=0
 while (( stable < 1 )); do
   reason=""
-  free_vram_mib="$(nvidia-smi -i 0 --query-gpu=memory.free --format=csv,noheader,nounits)"
-  if [[ ! "$free_vram_mib" =~ ^[0-9]+$ ]]; then
-    reason="cannot read free VRAM on GPU 0"
-  elif (( free_vram_mib < 4096 )); then
-    reason="only $((free_vram_mib/1024)) GiB free VRAM"
-  fi
-
   available_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
   if (( available_kib < 6*1024*1024 )); then
     reason="only $((available_kib/1024/1024)) GiB MemAvailable"
@@ -25,8 +18,8 @@ while (( stable < 1 )); do
   if [[ -z "$reason" ]]; then
     stable=$((stable+1))
     gpu_pids="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits | tr '\n' ' ')"
-    printf '[READY] Free VRAM %d MiB; MemAvailable %d GiB; concurrent CUDA PIDs: %s\n' \
-      "$free_vram_mib" "$((available_kib/1024/1024))" "${gpu_pids:-none}"
+    printf '[READY] MemAvailable %d GiB; concurrent CUDA PIDs: %s\n' \
+      "$((available_kib/1024/1024))" "${gpu_pids:-none}"
   else
     stable=0
     printf '[WAIT] %s.\n' "$reason"
@@ -51,4 +44,4 @@ exec "$ROOT/.venv/bin/python" -u scripts/run_cifar10_tuning.py \
   --plan results/cifar10_full_validation_v2/job_plan.json \
   --output-dir results/cifar10_full_validation_v2 \
   --gpu-poll-seconds 30 --minimum-memory-gib 6 \
-  --allow-concurrent-gpu --minimum-free-vram-gib 4
+  --allow-concurrent-gpu

@@ -42,11 +42,12 @@ The selected candidate and detailed ranking are recorded in
 independent verifier receipt is `verification.json`. A compact committed copy
 of the plan, selection, environment, execution log, and model hashes is in
 [`docs/evidence/cifar10_full_validation_v2/`](evidence/cifar10_full_validation_v2/README.md).
-Per-job GPU PIDs and memory snapshots are in `execution_context.jsonl`. The v2 run overlapped the
-existing CUDA workload with a 4 GiB free-VRAM gate and 5 GiB inter-job host-RAM
-gate. Runtime is recorded but excluded from ranking because shared load affects
-timing. Final official-test metrics are saved per candidate but are not used in
-selection.
+Per-job GPU PIDs and memory snapshots are in `execution_context.jsonl`. The v2
+run overlapped the existing CUDA workload with a 4 GiB free-VRAM gate and 5 GiB
+inter-job host-RAM gate. This describes the historical run; the current tuning
+runner no longer enforces a free-VRAM floor. Runtime is recorded but excluded
+from ranking because shared load affects timing. Final official-test metrics
+are saved per candidate but are not used in selection.
 
 An earlier attempt is retained in `results/cifar10_full_validation_v1/` for
 provenance. Its 0.01/0 candidate completed before another CUDA job started. Its
@@ -91,10 +92,10 @@ The CIFAR-100 plan retains its existing `lr=0.03` baseline.
 The repository has 423 registered CIFAR-10 jobs across 144 scheduled research
 blocks. The 17 representative jobs above do not complete that suite and do not
 claim exhaustive implementation of all 152 catalogue blocks. After the
-validation gates pass, run the full suite sequentially with `--stop-on-error`,
-`--minimum-free-vram-gib 4`, and `--minimum-memory-gib 5`. The user authorized
-concurrent CUDA work when VRAM is available; the suite still runs one CAFCL job
-at a time. Per-job start and end VRAM, RAM, and CUDA PID snapshots are recorded
+validation gates pass, run the full suite sequentially with `--stop-on-error`
+and `--minimum-memory-gib 5`. The runner does not wait for a free-VRAM
+threshold; the suite still runs one CAFCL job at a time. Per-job start and end
+VRAM, RAM, and CUDA PID snapshots are recorded
 in `results/cifar10/execution_context.jsonl`. Then independently verify all 423
 job artifacts and produce the required analyses and reports with
 `python scripts/analyze_cifar10_production.py --results-root results/cifar10`.
